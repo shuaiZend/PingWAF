@@ -683,6 +683,12 @@ Sites → [site] → Certificates → Add → Let's Encrypt
   - DNSPod (Tencent Cloud) — `tencent`
   - Huawei Cloud — `huawei`
   - Amazon Route 53 — `route53`
+  - Hurricane Electric — `he`
+
+For Hurricane Electric, set `username` and `password` in the DNS provider
+configuration. Use your dns.he.net account credentials. The issuer discovers
+the closest hosted zone and removes each challenge TXT record after
+validation.
 
 Route 53 uses the AWS SDK credential chain of the issuing process (an EC2
 instance role on AWS, or the standard `AWS_*` environment/configuration). Set

@@ -55,6 +55,7 @@ buffer_days = 30
 | `ali` | Alibaba Cloud DNS | `https://alidns.aliyuncs.com?access_key_id=xxx&access_key_secret=xxx` |
 | `cf` | Cloudflare | `https://api.cloudflare.com?token=xxx` |
 | `huawei` | Huawei Cloud DNS | `https://dns.{region}.myhuaweicloud.com?access_key_id=xxx&access_key_secret=xxx` |
+| `he` | Hurricane Electric | `https://dns.he.net?username=$ENV:HE_Username&password=$ENV:HE_Password` |
 | `route53` | Amazon Route 53 | `https://route53.amazonaws.com?hosted_zone_id=Z123EXAMPLE` |
 | `tencent` | DNSPod / Tencent Cloud | `https://dnspod.tencentcloudapi.com?access_key_id=xxx&access_key_secret=xxx` |
 | `manual` or unset | — | No API. The TXT record is logged and you add it yourself. |
@@ -66,6 +67,10 @@ waiting for a TXT record nobody is going to add.
 
 Any value in `dns_service_url` may be written as `$ENV:NAME` and is read from the
 environment, so credentials stay out of the configuration file.
+
+For Hurricane Electric, use the dns.he.net account username and password.
+The issuer expands `$ENV:` in either credential. Percent-encode reserved URL
+characters when putting literal credentials in `dns_service_url`.
 
 The provider adds the `_acme-challenge` TXT record, waits for validation, and
 removes it afterwards.
@@ -126,7 +131,7 @@ write can leave a TXT value for an operator to review.
 | `domains` | string | Comma-separated domain list |
 | `acme` | string | `lets_encrypt` to enable ACME for this certificate |
 | `dns_challenge` | bool | Use DNS-01 instead of HTTP-01 |
-| `dns_provider` | string | `ali`, `cf`, `huawei`, `tencent`, `route53`, `manual` |
+| `dns_provider` | string | `ali`, `cf`, `huawei`, `tencent`, `route53`, `he`, `manual` |
 | `dns_service_url` | string | Provider endpoint and credentials |
 | `buffer_days` | int | Renew this many days before expiry |
 | `is_default` | bool | Serve this certificate when SNI matches nothing |
