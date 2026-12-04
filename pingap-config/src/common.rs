@@ -181,6 +181,27 @@ pub fn parse_he_service_url(value: &str) -> Result<(String, String)> {
     username.zip(password).ok_or_else(invalid)
 }
 
+#[cfg(test)]
+mod he_service_url_tests {
+    use super::parse_he_service_url;
+
+    #[test]
+    fn rejects_invalid_he_service_urls_without_echoing_credentials() {
+        for url in [
+            "https://dns.he.net?username=user&password=mock-secret&extra=1",
+            "https://other.example?username=user&password=mock-secret",
+            "https://user:mock-secret@dns.he.net?username=user&password=other",
+            "https://dns.he.net?username=user&password=mock-secret#fragment",
+            "https://dns.he.net?username=user&password=mock-secret&password=other",
+            "https://dns.he.net?username=&password=mock-secret",
+            "https://dns.he.net?username=user&password=",
+        ] {
+            let error = parse_he_service_url(url).expect_err("invalid HE URL");
+            assert!(!error.to_string().contains("mock-secret"));
+        }
+    }
+}
+
 pub const ROUTE53_SERVICE_URL: &str = "https://route53.amazonaws.com";
 
 /// Accept the bare AWS zone ID and the resource path returned by Route 53.

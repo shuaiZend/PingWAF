@@ -1327,9 +1327,10 @@ certificate event.
 
 With `he` (Hurricane Electric), use `dns-01` and set `acme_dns_config` to
 `{"username":"user@example.com","password":"$ENV:HE_Password"}`.
-The issuer reads a value prefixed with `$ENV:` from its environment. Literal
-values also work. Hurricane Electric zone discovery uses the configured
-dns.he.net account.
+Use a dedicated dns.he.net account. The issuer reads a value prefixed with
+`$ENV:` from its environment. A literal password is stored in clear text and
+can appear in API responses and backups. The form-based provider is best-effort
+and cannot use accounts with two-factor authentication.
 
 `acme_issuer_agent_id` (optional) pins the certificate to one issuer agent.
 The agent must already be marked `acme_issuer=true` and serve the

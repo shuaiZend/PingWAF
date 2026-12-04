@@ -10,6 +10,12 @@ verbatim for reference and attribution, and is not maintained here.
 
 ## [Unreleased]
 
+### Added
+
+- Hurricane Electric DNS-01 issuance and renewal (`he`) using the dns.he.net
+  management forms. The provider discovers delegated zones, recovers existing
+  challenge TXT values, and removes matching copies after validation.
+
 ## [PingWAF 0.33.26] — 2026-12-04
 
 ### Fixed

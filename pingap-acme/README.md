@@ -68,9 +68,22 @@ waiting for a TXT record nobody is going to add.
 Any value in `dns_service_url` may be written as `$ENV:NAME` and is read from the
 environment, so credentials stay out of the configuration file.
 
-For Hurricane Electric, use the dns.he.net account username and password.
-The issuer expands `$ENV:` in either credential. Percent-encode reserved URL
-characters when putting literal credentials in `dns_service_url`.
+Hurricane Electric uses the dns.he.net account login password for hosted
+DNS record management. Use a dedicated account instead of a personal account.
+Accounts with two-factor authentication (2FA) cannot use this form login.
+Prefer `$ENV:HE_Password` and set `HE_Password` in the issuing process's
+environment. The issuer expands `$ENV:` in either credential at runtime.
+
+A literal password in `CertificateConf.dns_service_url` is stored in clear
+text in the config file or etcd and may be included in backups. Managed
+PingWAF also stores literal passwords in the database under `acme_dns_config`
+and sends them to the issuer agent as part of its configuration. Certificate
+API responses can include the stored value. Percent-encode reserved URL
+characters if supplying a literal password in `dns_service_url`.
+
+This provider is best-effort. It submits and parses the dns.he.net HTML
+management forms because there is no official hosted-record management API
+for this workflow. A change to those pages can break it.
 
 The provider adds the `_acme-challenge` TXT record, waits for validation, and
 removes it afterwards.

@@ -50,7 +50,7 @@ fn hosted_zones(page: &str) -> Result<Vec<(String, String)>> {
         .captures_iter(page)
         .find(|capture| attribute(&capture[1], "id") == Some("domains_table"))
         .and_then(|capture| capture.get(0))
-        .ok_or_else(|| fail(PROVIDER, "zone_lookup", "", "could not read the hosted zones; check the dns.he.net credentials"))?;
+        .ok_or_else(|| fail(PROVIDER, "zone_lookup", "", "could not read the hosted zones; check the dns.he.net account and whether the DNS management page has changed"))?;
     let table = page[table.end()..]
         .split("</table")
         .next()
@@ -91,10 +91,10 @@ fn unquote_txt(value: &str) -> &str {
     value
 }
 
-fn find_record_id<'a>(
+fn find_record_ids<'a>(
     page: &'a str,
     record: &DnsRecord,
-) -> Result<Option<&'a str>> {
+) -> Result<Vec<&'a str>> {
     let mut dns_rows = ROW
         .captures_iter(page)
         .filter(|row| {
@@ -110,7 +110,7 @@ fn find_record_id<'a>(
         return Err(error("could not read the zone's record list"));
     }
 
-    let mut found = None;
+    let mut found = Vec::new();
     for row in dns_rows {
         let start = row.get(0).expect("row tag").end();
         let cells = page[start..].split("</tr").next().unwrap_or_default();
@@ -124,8 +124,11 @@ fn find_record_id<'a>(
                 .eq_ignore_ascii_case(&record.fqdn);
             txt_type |= text.eq_ignore_ascii_case("TXT")
                 || TAG.captures_iter(text).any(|tag| {
-                    attribute(&tag[1], "data")
-                        .is_some_and(|kind| kind.eq_ignore_ascii_case("TXT"))
+                    ["data", "alt"].iter().any(|key| {
+                        attribute(&tag[1], key).is_some_and(|kind| {
+                            kind.eq_ignore_ascii_case("TXT")
+                        })
+                    })
                 });
             value_matches |= unquote_txt(text) == record.value
                 || attribute(&cell[1], "data")
@@ -141,11 +144,11 @@ fn find_record_id<'a>(
                 .ok_or_else(|| {
                     error("matching TXT record has no valid record ID")
                 })?;
-            if found.replace(id).is_some() {
-                return Err(error("multiple TXT records match the challenge"));
-            }
+            found.push(id);
         }
     }
+    found.sort_unstable();
+    found.dedup();
     Ok(found)
 }
 
@@ -159,15 +162,24 @@ pub(crate) struct HeDnsTask {
 
 impl HeDnsTask {
     pub(crate) fn new(url: &str) -> Result<Self> {
+        Self::with_credential_env(url, |name| std::env::var(name).ok())
+    }
+
+    fn with_credential_env(
+        url: &str,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self> {
         let (username, password) = parse_he_service_url(url)
             .map_err(|error| fail(PROVIDER, "configure", "", error))?;
         let resolve_credential = |value: String| {
             if let Some(name) = value.strip_prefix("$ENV:") {
-                return std::env::var(name).ok().filter(|value| !value.trim().is_empty())
+                return env(name).filter(|value| !value.trim().is_empty())
                     .ok_or_else(|| fail(PROVIDER, "configure", "", "a Hurricane Electric credential environment variable is missing or empty"));
             }
             Ok(value)
         };
+        let username = resolve_credential(username)?;
+        let password = resolve_credential(password)?;
         Ok(Self {
             client: dns_http_client_builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -176,10 +188,23 @@ impl HeDnsTask {
                     fail(PROVIDER, "configure", "", error.without_url())
                 })?,
             endpoint: HE_SERVICE_URL.to_string(),
-            username: resolve_credential(username)?,
-            password: resolve_credential(password)?,
+            username,
+            password,
             record: Mutex::new(None),
         })
+    }
+
+    async fn list_records(&self, zone_id: &str, zone: &str) -> Result<String> {
+        self.post(
+            "find_record",
+            zone,
+            &[
+                ("hosted_dns_zoneid", zone_id),
+                ("menu", "edit_zone"),
+                ("hosted_dns_editzone", ""),
+            ],
+        )
+        .await
     }
 
     async fn post(
@@ -218,7 +243,14 @@ impl HeDnsTask {
         let page = response.text().await.map_err(|error| {
             fail(PROVIDER, stage, zone, error.without_url())
         })?;
-        if page.contains(">Incorrect<") {
+        // HE commonly wraps its login error in an HTML element.
+        if page.trim().eq_ignore_ascii_case("Incorrect")
+            || page.split('<').any(|element| {
+                element.split_once('>').is_some_and(|(_, text)| {
+                    text.trim().eq_ignore_ascii_case("Incorrect")
+                })
+            })
+        {
             return Err(fail(
                 PROVIDER,
                 stage,
@@ -241,7 +273,7 @@ impl AcmeDnsTask for HeDnsTask {
         // The server may apply a write even if the request times out. Keep
         // enough information for the order's cleanup to look up the exact TXT.
         *self.record.lock().await = Some((zone_id.clone(), record.clone()));
-        let page = self
+        let creation = self
             .post(
                 "create_record",
                 zone,
@@ -259,20 +291,32 @@ impl AcmeDnsTask for HeDnsTask {
                     ("hosted_dns_editrecord", "Submit"),
                 ],
             )
-            .await?;
-        if operation_status(&page).is_some_and(|status| {
-            status.starts_with("Successfully added new record")
-        }) || matches!(find_record_id(&page, &record), Ok(Some(_)))
-        {
-            Ok(())
-        } else {
-            Err(fail(
+            .await;
+        let error = match creation {
+            Ok(page)
+                if operation_status(&page).is_some_and(|status| {
+                    status.starts_with("Successfully added new record")
+                }) || matches!(find_record_ids(&page, &record), Ok(ids) if !ids.is_empty()) =>
+            {
+                return Ok(());
+            },
+            Ok(_) => fail(
                 PROVIDER,
                 "create_record",
                 zone,
                 "dns.he.net did not confirm TXT record creation",
-            ))
+            ),
+            Err(error) => error,
+        };
+
+        // HE may reject an existing record or report a transport failure
+        // after writing it. Confirm the exact TXT in a fresh zone listing.
+        if let Ok(page) = self.list_records(zone_id, zone).await
+            && matches!(find_record_ids(&page, &record), Ok(ids) if !ids.is_empty())
+        {
+            return Ok(());
         }
+        Err(error)
     }
 
     async fn done(&self) -> Result<()> {
@@ -280,18 +324,8 @@ impl AcmeDnsTask for HeDnsTask {
         let Some((zone_id, record)) = pending.as_ref() else {
             return Ok(());
         };
-        let page = self
-            .post(
-                "find_record",
-                &record.zone,
-                &[
-                    ("hosted_dns_zoneid", zone_id),
-                    ("menu", "edit_zone"),
-                    ("hosted_dns_editzone", ""),
-                ],
-            )
-            .await?;
-        if let Some(id) = find_record_id(&page, record)? {
+        let page = self.list_records(zone_id, &record.zone).await?;
+        for id in find_record_ids(&page, record)? {
             let page = self
                 .post(
                     "delete_record",
@@ -306,7 +340,11 @@ impl AcmeDnsTask for HeDnsTask {
                     ],
                 )
                 .await?;
-            if operation_status(&page) != Some("Successfully removed record.") {
+            // Match HE's deletion message as used by acme.sh and allow a
+            // suffix if the page adds record details to the confirmation.
+            if !operation_status(&page).is_some_and(|status| {
+                status.starts_with("Successfully removed record.")
+            }) {
                 return Err(fail(
                     PROVIDER,
                     "delete_record",
@@ -336,7 +374,7 @@ mod tests {
     const RECORDS: &str = r#"
         <table><tr><td><table>
         <tr class="dns_tr" id="101"><td>_acme-challenge.api.example.com</td><td><img data="TXT"></td><td data="&quot;apex-token&quot;"></td></tr>
-        <tr id='102' class='dns_tr'><td>_acme-challenge.api.example.com.</td><td><img data='TXT'></td><td data='wildcard-token'></td></tr>
+        <tr id='102' class='dns_tr'><td>_acme-challenge.api.example.com.</td><td><img alt='TXT'></td><td data='wildcard-token'></td></tr>
         <tr class="dns_tr" id="103"><td>_acme-challenge.other.api.example.com</td><td>TXT</td><td>wildcard-token</td></tr>
         <tr class="dns_tr" id="104"><td>_acme-challenge.api.example.com</td><td>CNAME</td><td>wildcard-token</td></tr>
         </table></td></tr></table>
@@ -406,6 +444,70 @@ mod tests {
             })
             .collect();
         assert_eq!(deleted, ["101", "102"]);
+    }
+
+    #[tokio::test]
+    async fn rejected_duplicate_is_reused_and_all_exact_copies_are_removed() {
+        let copies = RECORDS.replace("id='102'", "id='105'");
+        let records = format!("{RECORDS}{copies}");
+        let server = Server::start(move |request| {
+            let form: std::collections::HashMap<_, _> =
+                form_urlencoded::parse(request.body.as_bytes()).collect();
+            if form.contains_key("hosted_dns_editrecord") {
+                return (409, "Record already exists".into());
+            }
+            if form.contains_key("hosted_dns_delrecord") {
+                return (200, r#"<div id="dns_status"> Successfully removed record. Zone saved. </div>"#.into());
+            }
+            if form.contains_key("menu") {
+                return (200, records.clone());
+            }
+            (200, ZONES.into())
+        }).await;
+
+        let task = task(&server);
+        task.add_txt_record(
+            "_acme-challenge.api.example.com",
+            "wildcard-token",
+        )
+        .await
+        .expect("reuse the existing TXT record after the create is rejected");
+        task.done().await.expect("clean up every matching copy");
+        task.done().await.expect("cleanup can be called again");
+
+        let requests = server.take();
+        assert_eq!(requests.len(), 6);
+        let removed: Vec<_> = requests
+            .iter()
+            .filter_map(|request| {
+                let form: std::collections::HashMap<_, _> =
+                    form_urlencoded::parse(request.body.as_bytes()).collect();
+                form.get("hosted_dns_delrecord")?;
+                Some(form["hosted_dns_recordid"].to_string())
+            })
+            .collect();
+        assert_eq!(removed, ["102", "105"]);
+    }
+
+    #[test]
+    fn rejects_missing_or_empty_credential_environment_values() {
+        for url in [
+            "https://dns.he.net?username=$ENV:HE_Username&password=password",
+            "https://dns.he.net?username=username&password=$ENV:HE_Password",
+        ] {
+            for value in [None, Some(""), Some("  ")] {
+                let Err(error) = HeDnsTask::with_credential_env(url, |_| {
+                    value.map(str::to_owned)
+                }) else {
+                    panic!("expected invalid environment credential");
+                };
+                assert!(
+                    error
+                        .to_string()
+                        .contains("environment variable is missing or empty")
+                );
+            }
+        }
     }
 
     #[tokio::test]
