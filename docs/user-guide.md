@@ -606,6 +606,22 @@ looks like `http.request.uri.path matches "(?i)\.(?:png|jpg)$"` — and
 disables the preset so the same requests are not matched twice. Use it when
 a preset is almost right but needs conditions the preset cannot express.
 
+### Response Compression
+
+Use **Site → Caching → Response compression** to let the edge compress
+eligible HTTP responses when the client advertises gzip, Brotli, or Zstandard
+support. PingWAF can compress a plain response from the origin and passes
+through responses that already have a content encoding. Compression happens
+when sending the response, so it works with or without caching, including
+on cache hits. The switch defaults to off for each site.
+
+Long-lived `text/event-stream` responses are left uncompressed — a compressor
+would buffer the events — as are responses carrying `Cache-Control:
+no-transform` or a byte range. Plain responses get `Vary: Accept-Encoding` so
+a shared cache cannot reuse an identity response for a client that accepts
+compression. Compression can enable BREACH-style attacks when a response mixes
+a secret with attacker-controlled input; keep the switch off for such pages.
+
 ### Image Optimization
 
 **Site → Cache → Image optimization** switches on the data plane's

@@ -944,6 +944,8 @@ pub struct SiteCacheSettings {
     /// Image optimization policy; `None` = never configured.
     #[serde(default)]
     pub image_optimization: Option<ImageOptimization>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub response_compression_enabled: bool,
 }
 
 /// Per-site image optimization, mirrored from `SiteCacheSettings`.
@@ -3480,6 +3482,7 @@ impl RuleCache {
                 .image_optimization
                 .as_ref()
                 .map(Self::convert_image_optimization),
+            response_compression_enabled: s.response_compression_enabled,
         }
     }
 
@@ -3974,6 +3977,27 @@ impl RuleCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The control plane's bool must survive the proto -> agent cache
+    /// conversion; the cached-rules bundle is what `src/pingwaf.rs` reads
+    /// when it decides whether to attach the compression plugin.
+    #[test]
+    fn response_compression_reaches_the_agent_cache() {
+        let proto = proto::SiteCacheSettings {
+            response_compression_enabled: true,
+            ..Default::default()
+        };
+        assert!(
+            RuleCache::convert_site_cache_settings(&proto)
+                .response_compression_enabled
+        );
+        assert!(
+            !RuleCache::convert_site_cache_settings(
+                &proto::SiteCacheSettings::default()
+            )
+            .response_compression_enabled
+        );
+    }
 
     #[test]
     fn server_header_policy_maps_the_control_plane_modes() {

@@ -2251,6 +2251,7 @@ export interface CacheSettings {
    * configured; `enabled: false` inside the object is a deliberate off.
    */
   image_optimization: ImageOptimization | null
+  response_compression_enabled: boolean
   /** The global single-file ceiling every site value is clamped against. */
   global_max_file_size_mb: number
   /** Resolved cap: min(global, max_file_size_mb?). */
@@ -2305,6 +2306,7 @@ export interface UpdateCacheSettingsRequest {
   cache_type_policy?: CacheTypePolicy | null
   /** Absent = unchanged; null stops optimizing for this site. */
   image_optimization?: ImageOptimization | null
+  response_compression_enabled?: boolean
 }
 
 /**

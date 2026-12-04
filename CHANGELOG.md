@@ -15,6 +15,16 @@ verbatim for reference and attribution, and is not maintained here.
 - Hurricane Electric DNS-01 issuance and renewal (`he`) using the dns.he.net
   management forms. The provider discovers delegated zones, recovers existing
   challenge TXT values, and removes matching copies after validation.
+- **Per-site response compression.** A site can now ask the edge to compress
+  eligible responses for clients that advertise gzip, Brotli or Zstandard.
+  The switch is off by default, lives in the console's Caching page and works
+  with or without caching; the edge reuses the existing `pingap:compression`
+  plugin, respects `no-transform`, range responses and origin
+  `Content-Encoding`, and adds `Vary: Accept-Encoding` to plain responses so a
+  shared cache cannot serve an identity response to a client that accepts
+  compression. Long-lived `text/event-stream` responses are left uncompressed,
+  since a compressor would buffer the events. Configuration and certificate
+  storage are unchanged.
 
 ## [PingWAF 0.33.26] — 2026-12-04
 
