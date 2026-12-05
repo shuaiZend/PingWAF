@@ -1291,11 +1291,13 @@ Add a certificate (manual upload or ACME request).
   "domain": "example.com",
   "cert_pem": "-----BEGIN CERTIFICATE-----\n...",
   "key_pem": "-----BEGIN PRIVATE KEY-----\n...",
-  "issuer": "Let's Encrypt",
-  "expires_at": "2025-12-31T23:59:59Z",
   "auto_renew": false
 }
 ```
+
+For PEM uploads, the server derives `issuer`, `not_before`, and `expires_at`
+from the first certificate in the bundle (the leaf). Values supplied for
+these fields alongside a PEM are ignored.
 
 **Request (ACME):**
 ```json
@@ -1350,6 +1352,9 @@ Get certificate details, `warnings` included.
 
 Update certificate. The response carries `warnings` recomputed against the
 post-update hostnames.
+
+Replacing the PEM refreshes its metadata. An update that supplies `issuer`,
+`not_before`, or `expires_at` without replacing the PEM returns `400`.
 
 ### DELETE /sites/{site_id}/certificates/{cert_id}
 
@@ -1412,7 +1417,7 @@ Restrictions on an unbound row:
 
 Upload a certificate **without** naming a site (administrators). The body is
 the manual-upload shape — `domain` and the PEM pair are mandatory; `site_id`
-is simply omitted:
+is simply omitted. The server derives the same metadata from the leaf.
 
 ```json
 {

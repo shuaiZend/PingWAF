@@ -48,6 +48,7 @@ pub struct KeyMaterial {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CertMeta {
     pub subject_dn: String,
+    pub issuer_dn: String,
     pub common_name: Option<String>,
     pub organization: Option<String>,
     /// Lowercase hex, no separators.
@@ -190,6 +191,7 @@ pub fn parse_cert_meta(cert_pem: &str) -> Result<CertMeta, MtlsError> {
 
     Ok(CertMeta {
         subject_dn,
+        issuer_dn: cert.issuer().to_string(),
         common_name,
         organization,
         serial,

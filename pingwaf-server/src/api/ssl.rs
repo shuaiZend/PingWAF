@@ -28,7 +28,7 @@ use crate::api::sites::{
     TlsPostureRequest,
 };
 use crate::api::state::AppState;
-use crate::api::validation::{validate_certificate_and_key, validate_pem_pair};
+use crate::api::validation::validate_pem_pair;
 use crate::auth::{AdminUser, AuthUser};
 use crate::grpc::notify_config_changed;
 use crate::models::{
@@ -1548,6 +1548,23 @@ async fn insert_certificate<C: ConnectionTrait>(
     site: Option<&site::Model>,
     payload: CreateCertificateRequest,
 ) -> Result<site_certificates::Model, ApiError> {
+    let model = prepare_certificate_insert(site, payload)?
+        .insert(db)
+        .await?;
+
+    tracing::info!(
+        site_id = ?model.site_id,
+        cert_id = %model.id,
+        domain = %model.domain,
+        "certificate created"
+    );
+    Ok(model)
+}
+
+fn prepare_certificate_insert(
+    site: Option<&site::Model>,
+    payload: CreateCertificateRequest,
+) -> Result<site_certificates::ActiveModel, ApiError> {
     super::common::validate_acme_dns_provider(
         payload.acme_dns_provider.as_deref(),
         Some(&payload.acme_challenge_type),
@@ -1560,11 +1577,12 @@ async fn insert_certificate<C: ConnectionTrait>(
             payload.acme_challenge_type
         )));
     }
+    let cert_pem = payload.cert_pem.filter(|pem| !pem.trim().is_empty());
     // An ACME order without an uploaded PEM is issued against the site's whole
     // hostname set, which a wildcard may not contain under http-01. Without a
     // site the whole request is refused further down instead: an order no site
     // carries can never be picked up by the edge.
-    if payload.cert_pem.is_none() && payload.acme_email.is_some() {
+    if cert_pem.is_none() && payload.acme_email.is_some() {
         if let Some(site) = site {
             ensure_acme_wildcard_supported(
                 site,
@@ -1578,24 +1596,16 @@ async fn insert_certificate<C: ConnectionTrait>(
     // plane: a broken certificate takes the site's HTTPS down, and this path
     // used to store whatever string arrived (2026-10-18 audit). The checks
     // live in `validation`, shared with the update path.
-    let has_pem = payload
-        .cert_pem
-        .as_deref()
-        .is_some_and(|pem| !pem.trim().is_empty());
-    match (
-        payload
-            .cert_pem
-            .as_deref()
-            .filter(|pem| !pem.trim().is_empty()),
+    let meta = match (
+        cert_pem.as_deref(),
         payload
             .key_pem
             .as_deref()
             .filter(|pem| !pem.trim().is_empty()),
     ) {
-        (Some(cert_pem), Some(key_pem)) => {
-            validate_certificate_and_key(cert_pem, key_pem)?;
+        (Some(cert_pem), key_pem) => {
+            Some(validate_pem_pair(cert_pem, key_pem)?)
         },
-        (Some(cert_pem), None) => validate_pem_pair(cert_pem, None)?,
         // A key without its certificate cannot be served; storing it would
         // leave the row looking complete.
         (None, Some(_)) => {
@@ -1603,18 +1613,12 @@ async fn insert_certificate<C: ConnectionTrait>(
                 "key_pem requires cert_pem".to_string(),
             ));
         },
-        (None, None) => {},
-    }
+        (None, None) => None,
+    };
 
     let timestamp = Utc::now();
-    let status = if has_pem {
-        match site {
-            // Nothing serves an unbound row, so no edge report ever corrects
-            // its status. Recording what the dates say keeps a lapsed
-            // certificate from looking healthy in the console forever.
-            None => uploaded_cert_status(payload.expires_at, timestamp),
-            Some(_) => cert_status::ACTIVE,
-        }
+    let status = if let Some(meta) = &meta {
+        uploaded_cert_status(meta.not_after.unix_timestamp(), timestamp)
     } else if payload.acme_email.is_some() {
         if site.is_none() {
             // Issuance runs on the edge, driven by the configuration of the
@@ -1637,11 +1641,11 @@ async fn insert_certificate<C: ConnectionTrait>(
         ));
     };
 
-    let model = site_certificates::ActiveModel {
+    let mut active = site_certificates::ActiveModel {
         id: Set(Uuid::new_v4()),
         site_id: Set(site.map(|site| site.id)),
         domain: Set(domain),
-        cert_pem: Set(payload.cert_pem),
+        cert_pem: Set(cert_pem),
         key_pem: Set(payload.key_pem),
         issuer: Set(payload.issuer),
         not_before: Set(payload.not_before),
@@ -1656,31 +1660,19 @@ async fn insert_certificate<C: ConnectionTrait>(
         failure_reason: Set(None),
         created_at: Set(timestamp),
         updated_at: Set(timestamp),
+    };
+    if let Some(meta) = meta {
+        active.set_pem_metadata(meta);
     }
-    .insert(db)
-    .await?;
-
-    tracing::info!(
-        site_id = ?model.site_id,
-        cert_id = %model.id,
-        domain = %model.domain,
-        "certificate created"
-    );
-    Ok(model)
+    Ok(active)
 }
 
-/// Initial status of an uploaded certificate that no site serves yet.
-///
-/// Served certificates get their status corrected by the edge report, which is
-/// why the upload path writes `active` for them. An unbound row has no edge to
-/// report anything, so its status follows its own dates from the start.
-fn uploaded_cert_status(
-    expires_at: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
-) -> &'static str {
-    match expires_at {
-        Some(expires_at) if expires_at <= now => cert_status::EXPIRED,
-        _ => cert_status::ACTIVE,
+/// Status at upload or replacement, based on the leaf's expiration time.
+fn uploaded_cert_status(expires_at: i64, now: DateTime<Utc>) -> &'static str {
+    if expires_at <= now.timestamp() {
+        cert_status::EXPIRED
+    } else {
+        cert_status::ACTIVE
     }
 }
 
@@ -1791,7 +1783,21 @@ async fn update_certificate(
     Ok(Json(response))
 }
 
-/// Validates and applies one certificate update, with or without an owner site.
+async fn apply_certificate_update(
+    state: &AppState,
+    site: Option<&site::Model>,
+    row: site_certificates::Model,
+    payload: UpdateCertificateRequest,
+) -> Result<site_certificates::Model, ApiError> {
+    let issuer = payload.acme_issuer_agent_id.flatten();
+    let active = prepare_certificate_update(site, row, payload)?;
+    if let Some(agent_id) = issuer {
+        validate_acme_issuer_agent(&state.db, site, agent_id).await?;
+    }
+    Ok(active.update(&state.db).await?)
+}
+
+/// Validates and prepares one certificate update, with or without an owner site.
 ///
 /// Split out of the handler so the path that edits a certificate uploaded
 /// before it was bound (`PUT /certificates/{id}` on an unowned row) shares every
@@ -1800,12 +1806,21 @@ async fn update_certificate(
 /// `site` is `None` for an unbound certificate, which drops exactly the one
 /// site-scoped step — the ACME wildcard guard, which needs the site's hostname
 /// set to compare against.
-async fn apply_certificate_update(
-    state: &AppState,
+fn prepare_certificate_update(
     site: Option<&site::Model>,
     row: site_certificates::Model,
     payload: UpdateCertificateRequest,
-) -> Result<site_certificates::Model, ApiError> {
+) -> Result<site_certificates::ActiveModel, ApiError> {
+    if payload.cert_pem.is_none()
+        && (payload.issuer.is_some()
+            || payload.not_before.is_some()
+            || payload.expires_at.is_some())
+    {
+        return Err(ApiError::BadRequest(
+            "issuer, not_before and expires_at are derived from cert_pem"
+                .to_string(),
+        ));
+    }
     // Replacing either half of the stored pair re-validates the pair as it
     // will be after this request: the update path used to store an unparsable
     // certificate (or a key that does not match it) that create would have
@@ -1826,14 +1841,16 @@ async fn apply_certificate_update(
     // A replacement certificate validates against the stored key and a
     // replacement key against the stored certificate, so a mismatched pair
     // cannot be assembled one request at a time.
-    if let Some(cert_pem) = next_cert {
-        validate_pem_pair(cert_pem, next_key)?;
+    let meta = if let Some(cert_pem) = next_cert {
+        Some(validate_pem_pair(cert_pem, next_key)?)
     } else if next_key.is_some() {
         return Err(ApiError::BadRequest(
             "key_pem requires a certificate: upload cert_pem with it"
                 .to_string(),
         ));
-    }
+    } else {
+        None
+    };
 
     // The domain is vetted first, exactly as on the create path: the ACME
     // wildcard guard below reads the hostname list, so letting it run on the
@@ -1850,13 +1867,7 @@ async fn apply_certificate_update(
 
     // An ACME order without a stored PEM is issued against the site's whole
     // hostname set, which a wildcard may not contain under http-01.
-    let cert_missing = match payload.cert_pem.as_deref() {
-        Some(pem) => pem.trim().is_empty(),
-        None => row
-            .cert_pem
-            .as_deref()
-            .is_none_or(|pem| pem.trim().is_empty()),
-    };
+    let cert_missing = meta.is_none();
     let acme_email = match payload.acme_email.as_ref() {
         Some(email) => non_empty(&Some(email.clone())),
         None => non_empty(&row.acme_email),
@@ -1886,25 +1897,27 @@ async fn apply_certificate_update(
             .as_ref()
             .or(row.acme_dns_config.as_ref()),
     )?;
+    let now = Utc::now();
     let mut active: site_certificates::ActiveModel = row.into();
 
     if let Some(domain) = next_domain {
         active.domain = Set(domain);
     }
     if let Some(cert) = payload.cert_pem {
-        active.cert_pem = Set(Some(cert));
+        active.cert_pem = Set(Some(cert).filter(|pem| !pem.trim().is_empty()));
+        if let Some(meta) = meta {
+            active.status =
+                Set(uploaded_cert_status(meta.not_after.unix_timestamp(), now)
+                    .to_string());
+            active.set_pem_metadata(meta);
+        } else {
+            active.issuer = Set(None);
+            active.not_before = Set(None);
+            active.expires_at = Set(None);
+        }
     }
     if let Some(key) = payload.key_pem {
         active.key_pem = Set(Some(key));
-    }
-    if let Some(issuer) = payload.issuer {
-        active.issuer = Set(non_empty(&Some(issuer)));
-    }
-    if let Some(nb) = payload.not_before {
-        active.not_before = Set(Some(nb));
-    }
-    if let Some(exp) = payload.expires_at {
-        active.expires_at = Set(Some(exp));
     }
     if let Some(ar) = payload.auto_renew {
         active.auto_renew = Set(ar);
@@ -1927,9 +1940,6 @@ async fn apply_certificate_update(
         active.acme_dns_config = Set(Some(config));
     }
     if let Some(issuer) = payload.acme_issuer_agent_id {
-        if let Some(agent_id) = issuer {
-            validate_acme_issuer_agent(&state.db, site, agent_id).await?;
-        }
         active.acme_issuer_agent_id = Set(issuer);
     }
     if let Some(status) = non_empty(&payload.status) {
@@ -1945,10 +1955,9 @@ async fn apply_certificate_update(
             active.failure_reason = Set(None);
         }
     }
-    active.updated_at = Set(Utc::now());
+    active.updated_at = Set(now);
 
-    let updated = active.update(&state.db).await?;
-    Ok(updated)
+    Ok(active)
 }
 
 /// Pushes the configuration of every site that uses `cert_id`: the owner, when
@@ -3433,22 +3442,96 @@ mod tests {
         );
     }
 
-    /// Uploaded certificates that nothing serves yet have no edge report to
-    /// correct their status, so the write records what the dates say.
     #[test]
-    fn an_unbound_upload_gets_its_status_from_its_validity() {
+    fn a_pem_upload_gets_its_status_from_its_expiration() {
         let now = Utc::now();
         assert_eq!(
-            uploaded_cert_status(Some(now + chrono::Duration::days(1)), now),
+            uploaded_cert_status(now.timestamp() + 1, now),
             cert_status::ACTIVE
         );
-        // No expiry recorded: nothing says it lapsed.
-        assert_eq!(uploaded_cert_status(None, now), cert_status::ACTIVE);
-        // Boundary: expiring exactly now is expired.
-        assert_eq!(uploaded_cert_status(Some(now), now), cert_status::EXPIRED);
         assert_eq!(
-            uploaded_cert_status(Some(now - chrono::Duration::days(1)), now),
+            uploaded_cert_status(now.timestamp(), now),
             cert_status::EXPIRED
+        );
+    }
+
+    #[test]
+    fn manual_upload_stores_metadata_from_the_leaf() {
+        let ca = crate::pki::mtls::generate_ca("CA", None, 20).unwrap();
+        let leaf = crate::pki::mtls::issue_client_cert(
+            &ca.cert_pem,
+            ca.key_pem.as_deref().unwrap(),
+            "Leaf",
+            None,
+            10,
+        )
+        .unwrap();
+        let payload = serde_json::from_value(serde_json::json!({
+            "domain": "a.example.com",
+            "cert_pem": format!("{}\n{}", leaf.cert_pem, ca.cert_pem),
+            "key_pem": leaf.key_pem,
+            "issuer": "supplied issuer",
+            "not_before": "2000-01-01T00:00:00Z",
+            "expires_at": "2000-01-02T00:00:00Z"
+        }))
+        .unwrap();
+        let row = prepare_certificate_insert(None, payload).unwrap();
+        assert_eq!(row.issuer, Set(Some(ca.meta.subject_dn)));
+        assert_eq!(
+            row.not_before,
+            Set(DateTime::from_timestamp(
+                leaf.meta.not_before.unix_timestamp(),
+                0
+            ))
+        );
+        assert_eq!(
+            row.expires_at,
+            Set(DateTime::from_timestamp(
+                leaf.meta.not_after.unix_timestamp(),
+                0
+            ))
+        );
+        assert_eq!(row.status, Set(cert_status::ACTIVE.to_string()));
+    }
+
+    #[test]
+    fn replacing_the_pem_refreshes_metadata_and_direct_edits_are_rejected() {
+        let old =
+            crate::pki::tls::generate_self_signed("Old", &[], 10).unwrap();
+        let new =
+            crate::pki::tls::generate_self_signed("New", &[], 20).unwrap();
+        let mut row = cert_model(Uuid::new_v4(), None);
+        row.cert_pem = Some(old.cert_pem);
+        row.key_pem = old.key_pem;
+        row.issuer = Some(old.meta.issuer_dn);
+        row.expires_at =
+            DateTime::from_timestamp(old.meta.not_after.unix_timestamp(), 0);
+
+        let direct_edit = UpdateCertificateRequest {
+            expires_at: Some(Utc::now()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            prepare_certificate_update(None, row.clone(), direct_edit),
+            Err(ApiError::BadRequest(_))
+        ));
+
+        let replacement = UpdateCertificateRequest {
+            cert_pem: Some(new.cert_pem),
+            key_pem: new.key_pem,
+            issuer: Some("supplied issuer".into()),
+            expires_at: row.expires_at,
+            ..Default::default()
+        };
+        let updated =
+            prepare_certificate_update(None, row, replacement).unwrap();
+        assert_eq!(updated.issuer, Set(Some(new.meta.issuer_dn)));
+        assert_eq!(
+            updated.expires_at,
+            Set(DateTime::from_timestamp(
+                new.meta.not_after.unix_timestamp(),
+                0
+            ))
         );
     }
 
