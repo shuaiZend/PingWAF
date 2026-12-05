@@ -58,7 +58,7 @@ WAF/缓存/路由规则、TLS 姿态与证书。
 名 SAN 证书）要服务多个站点的场景。证书落地为**未绑定**状态：没有属主站点、
 没有边缘节点在用，`status` 跟随自身有效期。之后：
 
-1. **上传** —— `POST /api/v1/certificates`，带 `domain`、`cert_pem` 与
+1. **上传** —— `POST /api/v1/certificates`，带 `cert_pem` 与
    `key_pem`（不带 `site_id`）。
 2. **逐个绑定站点** —— `POST /api/v1/certificates/{id}/bindings`，带
    `{"site_id": "…"}`。证书不覆盖站点主机名时绑定失败（`400`，列出未覆盖的

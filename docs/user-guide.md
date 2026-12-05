@@ -807,7 +807,7 @@ multi-hostname SAN certificate) will serve several sites. The row lands
 **unbound**: no site owns it, nothing serves it, and its status follows its
 own validity dates. From there:
 
-1. **Upload** — `POST /api/v1/certificates` with `domain`, `cert_pem` and
+1. **Upload** — `POST /api/v1/certificates` with `cert_pem` and
    `key_pem` (no `site_id`).
 2. **Bind each site** — `POST /api/v1/certificates/{id}/bindings` with
    `{"site_id": "…"}`. Binding fails with `400` when the certificate does not
