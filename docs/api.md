@@ -1311,6 +1311,7 @@ For PEM uploads, the server derives `domain` from the leaf's DNS Subject
 Alternative Names (SANs) and reads `issuer`, `not_before`, and `expires_at`
 from the same certificate. A PEM upload requires at least one DNS SAN.
 Values supplied for these fields alongside a PEM are ignored.
+The server clears ACME renewal and issuer settings when storing a manual PEM.
 
 **Request (ACME):**
 ```json
@@ -1367,8 +1368,8 @@ Update certificate. The response carries `warnings` recomputed against the
 post-update hostnames.
 
 Replacing the PEM refreshes its metadata. An update that supplies `issuer`,
-`not_before`, or `expires_at` without replacing the PEM returns `400`.
-Changing a manual upload's `domain` also requires a replacement PEM.
+`not_before`, or `expires_at` requires a nonblank replacement PEM or returns
+`400`. Changing a manual upload's `domain` also requires a replacement PEM.
 
 ### DELETE /sites/{site_id}/certificates/{cert_id}
 

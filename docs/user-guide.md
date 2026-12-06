@@ -794,10 +794,10 @@ stays `pending` until an issuer is designated or the PEM is uploaded.
 Sites → [site] → Certificates → Add → Upload
 ```
 
-Provide:
-- Certificate (PEM format, including chain)
-- Private key (PEM format)
-- Domain names covered
+Provide the PEM certificate chain with the leaf first, and its matching PEM
+private key. The leaf must contain at least one DNS Subject Alternative Name
+(SAN). The server derives the covered domains from the DNS SANs, and the
+console displays them after upload.
 
 ### Upload without a site, bind later
 

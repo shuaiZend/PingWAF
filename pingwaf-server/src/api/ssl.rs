@@ -352,6 +352,13 @@ pub struct CreateCertificateRequest {
     pub activate: bool,
 }
 
+impl CreateCertificateRequest {
+    fn requested_acme_issuer(&self) -> Option<Uuid> {
+        self.acme_issuer_agent_id
+            .filter(|_| usable_pem(self.cert_pem.as_deref()).is_none())
+    }
+}
+
 #[derive(Debug, Deserialize, Default)]
 pub struct UpdateCertificateRequest {
     #[serde(default)]
@@ -389,6 +396,10 @@ pub struct UpdateCertificateRequest {
 
 fn default_true() -> bool {
     true
+}
+
+fn usable_pem(pem: Option<&str>) -> Option<&str> {
+    pem.filter(|pem| !pem.trim().is_empty())
 }
 
 fn default_challenge_type() -> String {
@@ -1510,7 +1521,7 @@ async fn create_certificate(
 ) -> Result<Response, ApiError> {
     let id = parse_uuid(&site_id, "site id")?;
     let site = load_site_write(&state.db, id, &current).await?;
-    if let Some(agent_id) = payload.acme_issuer_agent_id {
+    if let Some(agent_id) = payload.requested_acme_issuer() {
         validate_acme_issuer_agent(&state.db, Some(&site), agent_id).await?;
     }
 
@@ -1589,17 +1600,6 @@ fn prepare_certificate_insert(
     site: Option<&site::Model>,
     payload: CreateCertificateRequest,
 ) -> Result<site_certificates::ActiveModel, ApiError> {
-    super::common::validate_acme_dns_provider(
-        payload.acme_dns_provider.as_deref(),
-        Some(&payload.acme_challenge_type),
-        payload.acme_dns_config.as_ref(),
-    )?;
-    if !acme_challenge::is_valid(&payload.acme_challenge_type) {
-        return Err(ApiError::BadRequest(format!(
-            "invalid acme_challenge_type '{}'",
-            payload.acme_challenge_type
-        )));
-    }
     let cert_pem = payload.cert_pem.filter(|pem| !pem.trim().is_empty());
     // Reject unparsable or mismatched PEM pairs before they reach the data
     // plane: a broken certificate takes the site's HTTPS down, and this path
@@ -1632,6 +1632,17 @@ fn prepare_certificate_insert(
             uploaded_cert_status(meta.not_after.unix_timestamp(), timestamp),
         )
     } else if payload.acme_email.is_some() {
+        super::common::validate_acme_dns_provider(
+            payload.acme_dns_provider.as_deref(),
+            Some(&payload.acme_challenge_type),
+            payload.acme_dns_config.as_ref(),
+        )?;
+        if !acme_challenge::is_valid(&payload.acme_challenge_type) {
+            return Err(ApiError::BadRequest(format!(
+                "invalid acme_challenge_type '{}'",
+                payload.acme_challenge_type
+            )));
+        }
         let Some(site) = site else {
             // Issuance runs on the edge, driven by the configuration of the
             // site that carries the certificate. One no site carries is never
@@ -1683,12 +1694,16 @@ fn prepare_certificate_insert(
     };
     if let Some(meta) = meta {
         active.set_pem_metadata(meta);
+        active.clear_acme_settings();
     }
     Ok(active)
 }
 
 /// Status at upload or replacement, based on the leaf's expiration time.
-fn uploaded_cert_status(expires_at: i64, now: DateTime<Utc>) -> &'static str {
+pub(crate) fn uploaded_cert_status(
+    expires_at: i64,
+    now: DateTime<Utc>,
+) -> &'static str {
     if expires_at <= now.timestamp() {
         cert_status::EXPIRED
     } else {
@@ -1809,9 +1824,8 @@ async fn apply_certificate_update(
     row: site_certificates::Model,
     payload: UpdateCertificateRequest,
 ) -> Result<site_certificates::Model, ApiError> {
-    let issuer = payload.acme_issuer_agent_id.flatten();
     let active = prepare_certificate_update(site, row, payload)?;
-    if let Some(agent_id) = issuer {
+    if let Set(Some(agent_id)) = active.acme_issuer_agent_id {
         validate_acme_issuer_agent(&state.db, site, agent_id).await?;
     }
     Ok(active.update(&state.db).await?)
@@ -1831,7 +1845,8 @@ fn prepare_certificate_update(
     row: site_certificates::Model,
     payload: UpdateCertificateRequest,
 ) -> Result<site_certificates::ActiveModel, ApiError> {
-    if payload.cert_pem.is_none()
+    let replacement = usable_pem(payload.cert_pem.as_deref());
+    if replacement.is_none()
         && (payload.issuer.is_some()
             || payload.not_before.is_some()
             || payload.expires_at.is_some())
@@ -1846,12 +1861,11 @@ fn prepare_certificate_update(
     // certificate (or a key that does not match it) that create would have
     // refused, which takes the site's HTTPS down on the next push
     // (2026-10-19 audit, D07).
-    let stored_cert =
-        row.cert_pem.as_deref().filter(|pem| !pem.trim().is_empty());
+    let stored_cert = usable_pem(row.cert_pem.as_deref());
     let stored_key =
         row.key_pem.as_deref().filter(|pem| !pem.trim().is_empty());
     let next_cert = match payload.cert_pem.as_deref() {
-        Some(pem) => Some(pem).filter(|pem| !pem.trim().is_empty()),
+        Some(_) => replacement,
         None => stored_cert,
     };
     let next_key = match payload.key_pem.as_deref() {
@@ -1872,12 +1886,22 @@ fn prepare_certificate_update(
         None
     };
 
-    let acme_managed = row.auto_renew && non_empty(&row.acme_email).is_some();
+    let has_acme_contact = |email: Option<&str>| {
+        email.is_some_and(|email| !email.trim().is_empty())
+    };
+    let had_acme_settings = has_acme_contact(row.acme_email.as_deref())
+        || row.acme_issuer_agent_id.is_some();
+    let acme_email =
+        payload.acme_email.as_deref().or(row.acme_email.as_deref());
+    let acme_managed = payload.auto_renew.unwrap_or(row.auto_renew)
+        && has_acme_contact(acme_email);
+    let manual_pem =
+        replacement.is_some() || (next_cert.is_some() && !had_acme_settings);
     let next_domain = match &meta {
-        Some(meta) if payload.cert_pem.is_some() => {
+        Some(meta) if replacement.is_some() => {
             Some(uploaded_cert_domain(meta)?)
         },
-        Some(_) if !acme_managed => {
+        _ if stored_cert.is_some() && (manual_pem || !acme_managed) => {
             if payload.domain.is_some() {
                 return Err(ApiError::BadRequest(
                     "domain is derived from cert_pem".to_string(),
@@ -1897,11 +1921,7 @@ fn prepare_certificate_update(
     // An ACME order without a stored PEM is issued against the site's whole
     // hostname set, which a wildcard may not contain under http-01.
     let cert_missing = meta.is_none();
-    let acme_email = match payload.acme_email.as_ref() {
-        Some(email) => non_empty(&Some(email.clone())),
-        None => non_empty(&row.acme_email),
-    };
-    if cert_missing && acme_email.is_some() {
+    if cert_missing && has_acme_contact(acme_email) {
         if let Some(site) = site {
             let challenge = non_empty(&payload.acme_challenge_type)
                 .unwrap_or_else(|| row.acme_challenge_type.clone());
@@ -1913,19 +1933,21 @@ fn prepare_certificate_update(
         }
     }
 
-    super::common::validate_acme_dns_provider(
-        payload
-            .acme_dns_provider
-            .as_deref()
-            .or(row.acme_dns_provider.as_deref()),
-        non_empty(&payload.acme_challenge_type)
-            .as_deref()
-            .or(Some(&row.acme_challenge_type)),
-        payload
-            .acme_dns_config
-            .as_ref()
-            .or(row.acme_dns_config.as_ref()),
-    )?;
+    if !manual_pem {
+        super::common::validate_acme_dns_provider(
+            payload
+                .acme_dns_provider
+                .as_deref()
+                .or(row.acme_dns_provider.as_deref()),
+            non_empty(&payload.acme_challenge_type)
+                .as_deref()
+                .or(Some(&row.acme_challenge_type)),
+            payload
+                .acme_dns_config
+                .as_ref()
+                .or(row.acme_dns_config.as_ref()),
+        )?;
+    }
     let now = Utc::now();
     let mut active: site_certificates::ActiveModel = row.into();
 
@@ -1948,28 +1970,32 @@ fn prepare_certificate_update(
     if let Some(key) = payload.key_pem {
         active.key_pem = Set(Some(key));
     }
-    if let Some(ar) = payload.auto_renew {
-        active.auto_renew = Set(ar);
-    }
-    if let Some(email) = payload.acme_email {
-        active.acme_email = Set(non_empty(&Some(email)));
-    }
-    if let Some(ct) = non_empty(&payload.acme_challenge_type) {
-        if !acme_challenge::is_valid(&ct) {
-            return Err(ApiError::BadRequest(format!(
-                "invalid acme_challenge_type '{ct}'"
-            )));
+    if manual_pem {
+        active.clear_acme_settings();
+    } else {
+        if let Some(ar) = payload.auto_renew {
+            active.auto_renew = Set(ar);
         }
-        active.acme_challenge_type = Set(ct);
-    }
-    if let Some(provider) = payload.acme_dns_provider {
-        active.acme_dns_provider = Set(non_empty(&Some(provider)));
-    }
-    if let Some(config) = payload.acme_dns_config {
-        active.acme_dns_config = Set(Some(config));
-    }
-    if let Some(issuer) = payload.acme_issuer_agent_id {
-        active.acme_issuer_agent_id = Set(issuer);
+        if let Some(email) = payload.acme_email {
+            active.acme_email = Set(non_empty(&Some(email)));
+        }
+        if let Some(ct) = non_empty(&payload.acme_challenge_type) {
+            if !acme_challenge::is_valid(&ct) {
+                return Err(ApiError::BadRequest(format!(
+                    "invalid acme_challenge_type '{ct}'"
+                )));
+            }
+            active.acme_challenge_type = Set(ct);
+        }
+        if let Some(provider) = payload.acme_dns_provider {
+            active.acme_dns_provider = Set(non_empty(&Some(provider)));
+        }
+        if let Some(config) = payload.acme_dns_config {
+            active.acme_dns_config = Set(Some(config));
+        }
+        if let Some(issuer) = payload.acme_issuer_agent_id {
+            active.acme_issuer_agent_id = Set(issuer);
+        }
     }
     if let Some(status) = non_empty(&payload.status) {
         if !cert_status::is_valid(&status) {
@@ -2425,7 +2451,7 @@ async fn create_unbound_certificate(
         ));
     }
 
-    if let Some(agent_id) = payload.acme_issuer_agent_id {
+    if let Some(agent_id) = payload.requested_acme_issuer() {
         validate_acme_issuer_agent(&state.db, None, agent_id).await?;
     }
     let model = insert_certificate(&state.db, None, payload).await?;
@@ -2459,7 +2485,7 @@ async fn create_global_certificate(
     let site_id = parse_uuid(&raw_site.to_string(), "site id")?;
     let site = load_site_write(&state.db, site_id, &current).await?;
     let activate = payload.activate;
-    if let Some(agent_id) = payload.acme_issuer_agent_id {
+    if let Some(agent_id) = payload.requested_acme_issuer() {
         validate_acme_issuer_agent(&state.db, Some(&site), agent_id).await?;
     }
 
@@ -3507,7 +3533,13 @@ mod tests {
             "key_pem": key.serialize_pem(),
             "issuer": "supplied issuer",
             "not_before": "2000-01-01T00:00:00Z",
-            "expires_at": "2000-01-02T00:00:00Z"
+            "expires_at": "2000-01-02T00:00:00Z",
+            "auto_renew": true,
+            "acme_email": "ops@example.com",
+            "acme_challenge_type": "dns-01",
+            "acme_dns_provider": "cloudflare",
+            "acme_dns_config": {"api_token": "test"},
+            "acme_issuer_agent_id": Uuid::new_v4(),
         });
         let row = prepare_certificate_insert(
             None,
@@ -3538,6 +3570,15 @@ mod tests {
             Set(DateTime::from_timestamp(meta.not_after.unix_timestamp(), 0))
         );
         assert_eq!(row.status, Set(cert_status::ACTIVE.to_string()));
+        assert_eq!(row.auto_renew, Set(false));
+        assert_eq!(row.acme_email, Set(None));
+        assert_eq!(
+            row.acme_challenge_type,
+            Set(acme_challenge::HTTP_01.to_string())
+        );
+        assert_eq!(row.acme_dns_provider, Set(None));
+        assert_eq!(row.acme_dns_config, Set(None));
+        assert_eq!(row.acme_issuer_agent_id, Set(None));
     }
 
     #[test]
@@ -3592,7 +3633,19 @@ mod tests {
             prepare_certificate_update(None, row.clone(), domain_edit),
             Err(ApiError::BadRequest(_))
         ));
+        let blank_replacement = UpdateCertificateRequest {
+            cert_pem: Some(" \n".into()),
+            key_pem: Some(String::new()),
+            domain: Some("wrong.example.com".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            prepare_certificate_update(None, row.clone(), blank_replacement),
+            Err(ApiError::BadRequest(message)) if message.contains("domain is derived")
+        ));
 
+        row.acme_email = Some("old-acme@example.com".into());
+        row.auto_renew = true;
         let replacement = UpdateCertificateRequest {
             cert_pem: Some(new.cert_pem),
             key_pem: new.key_pem,
@@ -3605,6 +3658,8 @@ mod tests {
             prepare_certificate_update(None, row, replacement).unwrap();
         assert_eq!(updated.domain, Set("new.example.com".to_string()));
         assert_eq!(updated.issuer, Set(Some(new.meta.issuer_dn)));
+        assert_eq!(updated.auto_renew, Set(false));
+        assert_eq!(updated.acme_email, Set(None));
         assert_eq!(
             updated.expires_at,
             Set(DateTime::from_timestamp(
@@ -3612,6 +3667,55 @@ mod tests {
                 0
             ))
         );
+    }
+
+    #[test]
+    fn blank_pem_does_not_allow_derived_fields_to_be_updated() {
+        let row = cert_model(Uuid::new_v4(), None);
+        for cert_pem in ["", " \n\t "] {
+            let payload = UpdateCertificateRequest {
+                cert_pem: Some(cert_pem.into()),
+                expires_at: Some(Utc::now()),
+                ..Default::default()
+            };
+            assert!(matches!(
+                prepare_certificate_update(None, row.clone(), payload),
+                Err(ApiError::BadRequest(message)) if message.contains("derived from cert_pem")
+            ));
+        }
+    }
+
+    #[test]
+    fn disabling_acme_cannot_change_the_domain_of_an_existing_pem() {
+        let leaf =
+            crate::pki::tls::generate_self_signed("ACME", &[], 10).unwrap();
+        let mut row = cert_model(Uuid::new_v4(), None);
+        row.cert_pem = Some(leaf.cert_pem);
+        row.key_pem = leaf.key_pem;
+        row.acme_email = Some("ops@example.com".into());
+        row.auto_renew = true;
+
+        for (auto_renew, acme_email) in
+            [(Some(false), None), (None, Some(String::new()))]
+        {
+            let payload = UpdateCertificateRequest {
+                domain: Some("wrong.example.com".into()),
+                auto_renew,
+                acme_email,
+                ..Default::default()
+            };
+            assert!(matches!(
+                prepare_certificate_update(None, row.clone(), payload),
+                Err(ApiError::BadRequest(message)) if message.contains("domain is derived")
+            ));
+        }
+
+        let payload = UpdateCertificateRequest {
+            domain: Some("updated.example.com".into()),
+            ..Default::default()
+        };
+        let updated = prepare_certificate_update(None, row, payload).unwrap();
+        assert_eq!(updated.domain, Set("updated.example.com".into()));
     }
 
     /// `bound_sites` / `bound_count` are filled from one index, and every

@@ -23,7 +23,8 @@
   `{"acme_issuer": true}`），再为站点新建 ACME 证书（HTTP-01，勾选立即启用）。
   远程 agent 默认是消费节点；不标记则 ACME 材料会被规则包剥离，站点继续用自签
   叶证书兜底。
-- **上传** —— 在 **SSL → 新建证书** 上传 PEM/key 并启用。
+- **上传** —— 在 **SSL → 新建证书** 上传 PEM 证书链及匹配的私钥。叶证书放在
+  首位，且至少包含一条 DNS SAN。上传后，控制台展示服务端从叶证书读取的域名。
 
 在替换证书就绪前，自签叶证书会继续兜底（issue #132），HTTPS 不会中断。详见
 [SSL Certificate Management](../user-guide.md#ssl-certificate-management)。
