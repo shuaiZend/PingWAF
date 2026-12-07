@@ -2809,6 +2809,28 @@ mod tests {
     }
 
     #[test]
+    fn rule_exception_can_target_a_managed_rule() {
+        use crate::rules::expression::parse_expression;
+        let engine = WafEngine::new(&WafEngineConfig {
+            enable_managed_rules: true,
+            rule_exceptions: HashMap::from([(
+                "PINGWAF-1010".to_string(),
+                vec![parse_expression(r#"http.request.uri.path eq "/sample""#)
+                    .unwrap()],
+            )]),
+            ..Default::default()
+        });
+        let mut request = req("GET", "/sample", "");
+        request.headers[0].1 = "sqlmap".into();
+        assert_eq!(engine.inspect(&request).action, WafAction::Pass);
+        request.path = "/other".into();
+        assert_eq!(
+            engine.inspect(&request).enforced_rule_id.as_deref(),
+            Some("PINGWAF-1010"),
+        );
+    }
+
+    #[test]
     fn custom_rule_monitor_mode_downgrades_block() {
         let custom = CompiledRule::compile(
             "BLOCK-SECRET",
