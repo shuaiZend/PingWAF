@@ -15,7 +15,7 @@ path = "src/lib.rs"
 
 [dependencies]
 ahash = { workspace = true }
-foreign-types = { version = "0.3.2", optional = true }
+foreign-types = { version = "0.5.0", optional = true }
 libc = { version = "0.2", optional = true }
 arc-swap = { workspace = true }
 async-trait = { workspace = true }
