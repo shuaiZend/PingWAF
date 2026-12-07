@@ -2640,11 +2640,11 @@ impl RuleCache {
         if previous == current {
             return;
         }
-        if current.is_none() {
-            self.clear_waf_auto_blocks(site_id);
-        } else if let Ok(mut counters) = self.waf_auto_ban_counters.lock() {
-            counters.clear_site(site_id);
-        }
+        // Any policy change invalidates the bans it produced: a ban created
+        // under a one-hit/600s policy must not outlive a switch to a higher
+        // threshold or a shorter duration. `clear_waf_auto_blocks` also
+        // drops the counters, so the next hit starts from the new policy.
+        self.clear_waf_auto_blocks(site_id);
     }
 
     /// Unblock an IP for a site.
