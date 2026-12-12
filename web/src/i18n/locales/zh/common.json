@@ -1998,7 +1998,7 @@
       "tabTunnels": "隧道",
       "tunnelListener": "隧道监听",
       "tunnelListenerOff": "未启用（非入口）",
-      "tunnelFingerprint": "证书 {fingerprint}…",
+      "tunnelFingerprint": "证书 {{fingerprint}}…",
       "tunnelIngress": "隧道入口地址",
       "tunnelIngressEdit": "编辑隧道入口地址",
       "tunnelIngressSet": "设置入口地址",

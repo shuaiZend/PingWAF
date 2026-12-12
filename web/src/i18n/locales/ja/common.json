@@ -1998,7 +1998,7 @@
       "tabTunnels": "トンネル",
       "tunnelListener": "トンネルリスナー",
       "tunnelListenerOff": "無効（イングレスではない）",
-      "tunnelFingerprint": "証明書 {fingerprint}…",
+      "tunnelFingerprint": "証明書 {{fingerprint}}…",
       "tunnelIngress": "トンネルイングレス",
       "tunnelIngressEdit": "トンネルイングレスを編集",
       "tunnelIngressSet": "イングレスを設定",

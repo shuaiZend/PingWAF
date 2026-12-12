@@ -1998,7 +1998,7 @@
       "tabTunnels": "Tunnels",
       "tunnelListener": "Tunnel listener",
       "tunnelListenerOff": "Off (not an ingress)",
-      "tunnelFingerprint": "cert {fingerprint}…",
+      "tunnelFingerprint": "cert {{fingerprint}}…",
       "tunnelIngress": "Tunnel ingress",
       "tunnelIngressEdit": "Edit the tunnel ingress address",
       "tunnelIngressSet": "Set an ingress address",
