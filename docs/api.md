@@ -4287,7 +4287,7 @@ newest first.
 
 ### POST /blocked-ips/block
 
-Issue a manual dynamic block for a site: a `BlockIp` command goes to every registered agent (queued for offline ones) and mirror rows are written so the dashboard reflects the block immediately; the next heartbeat reconciles any drift. `duration_seconds` of `0` (or omitted) blocks permanently until unblocked. Requires write permission on the site.
+Issue a manual dynamic block for a site: a `BlockIp` command goes to every registered agent (queued for offline ones) and mirror rows are written so the dashboard reflects the block immediately. Those rows are durable: a later heartbeat report reconciles only the agent-reported rows and never deletes a manual block. `duration_seconds` of `0` (or omitted) blocks permanently until unblocked. Requires write permission on the site.
 
 The `ip` field accepts a single address **or a CIDR range** (e.g. `198.51.100.0/24`, `2001:db8:abcd::/48`). CIDRs are normalised — host bits are truncated (`203.0.113.99/24` is stored as `203.0.113.0/24`) — and re-blocking the same target is idempotent. To keep a fat-fingered network-wide ban from taking the edge down, the mask is capped: **at most /16 for IPv4 and /32 for IPv6**; broader prefixes are rejected with `400` and a message containing `CIDR prefix too broad`.
 
