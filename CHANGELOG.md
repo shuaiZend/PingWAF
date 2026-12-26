@@ -18,7 +18,9 @@ verbatim for reference and attribution, and is not maintained here.
   through a normal site, for example `sso.pingwaf.local`; applications select the
   generated **PingWAF Unified Auth** OIDC provider, so the external identity
   provider only needs the portal's single callback URL. Configure it from
-  **Site auth → Unified authentication**.
+  **Site auth → Unified authentication**. Sessions are revoked when their login
+  method is disabled, and external subjects are bound to both provider and
+  issuer; production cookies use the `__Host-` prefix.
 
 ## [PingWAF 0.33.40] — 2026-12-24
 

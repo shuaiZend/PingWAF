@@ -1304,7 +1304,7 @@ authentication**:
 Unified authentication cannot be disabled while sites still reference its
 built-in provider; switch or disable their OIDC gate first. Config versions and
 encrypted backups intentionally omit the portal settings and key material, so
-re-save the portal configuration after restoring such a backup.
+re-save the portal configuration after restoring such a backup. Disabling a login method revokes existing portal sessions of that type; switching the external provider, changing its issuer, or changing the portal origin also invalidates affected sessions, and external subjects are scoped by both provider id and normalized issuer.
 
 ### Console OIDC (administrators)
 
