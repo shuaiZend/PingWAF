@@ -67,6 +67,11 @@ const OIDC_EXCHANGE: Rate = Rate {
     window: Duration::from_secs(60),
     limit: 30,
 };
+/// Unified authentication authorization requests per minute.
+const SSO_AUTHORIZE: Rate = Rate {
+    window: Duration::from_secs(60),
+    limit: 120,
+};
 /// Admin-started identity-link flows per minute.
 const OIDC_LINK: Rate = Rate {
     window: Duration::from_secs(60),
@@ -135,25 +140,21 @@ fn bucket_for(
         (_, "/mcp") => Some(("mcp", MCP)),
         ("POST", "/auth/login")
         | ("POST", "/auth/passkey/login/begin")
-        | ("POST", "/auth/passkey/login/finish")
-        | ("POST", "/login") => Some(("login", LOGIN)),
+        | ("POST", "/auth/passkey/login/finish") => Some(("login", LOGIN)),
         ("POST", "/auth/register") => Some(("register", REGISTER)),
         ("POST", "/auth/refresh") => Some(("refresh", REFRESH)),
         ("GET", path)
-            if (path.starts_with("/auth/oidc/")
-                || path.starts_with("/login/oidc/"))
-                && path.ends_with("/start") =>
+            if path.starts_with("/auth/oidc/") && path.ends_with("/start") =>
         {
             Some(("oidc_start", OIDC_START))
         },
         ("GET", path)
-            if (path.starts_with("/auth/oidc/")
-                || path.starts_with("/login/oidc/"))
+            if path.starts_with("/auth/oidc/")
                 && path.ends_with("/callback") =>
         {
             Some(("oidc_callback", OIDC_CALLBACK))
         },
-        ("POST", "/auth/oidc/exchange") | ("POST", "/oauth2/token") => {
+        ("POST", "/auth/oidc/exchange") => {
             Some(("oidc_exchange", OIDC_EXCHANGE))
         },
         ("POST", path)
@@ -257,6 +258,93 @@ pub(crate) fn consume_agent_registration(ip: IpAddr) -> Result<(), u64> {
 }
 
 /// `axum` middleware limiting the credential endpoints; see the module docs.
+fn portal_bucket_for(
+    method: &axum::http::Method,
+    path: &str,
+) -> Option<(&'static str, Rate)> {
+    match (method.as_str(), path) {
+        ("POST", "/login") => Some(("sso_login", LOGIN)),
+        ("GET", "/login/oidc/start") => Some(("sso_oidc_start", OIDC_START)),
+        ("GET", "/login/oidc/callback") => {
+            Some(("sso_oidc_callback", OIDC_CALLBACK))
+        },
+        ("POST", "/oauth2/token") => Some(("sso_oidc_exchange", OIDC_EXCHANGE)),
+        ("GET", "/oauth2/authorize") => {
+            Some(("sso_oidc_authorize", SSO_AUTHORIZE))
+        },
+        _ => None,
+    }
+}
+
+/// Client address for the portal, which always sits behind a local reverse
+/// proxy. Real clients arrive as loopback peers, so trust the proxy headers
+/// only for loopback peers and fall back to the peer address otherwise.
+fn portal_client_ip(request: &Request) -> Option<IpAddr> {
+    let peer = peer_addr(request).map(|addr| addr.ip());
+    match peer {
+        Some(ip) if ip.is_loopback() => {
+            if let Some(value) = request
+                .headers()
+                .get("x-real-ip")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.trim().parse::<IpAddr>().ok())
+            {
+                return Some(value);
+            }
+            if let Some(value) = request
+                .headers()
+                .get("x-forwarded-for")
+                .and_then(|value| value.to_str().ok())
+            {
+                if let Some(ip) = value
+                    .split(',')
+                    .rev()
+                    .map(str::trim)
+                    .find_map(|part| part.parse::<IpAddr>().ok())
+                {
+                    return Some(ip);
+                }
+            }
+            Some(ip)
+        },
+        other => other,
+    }
+}
+
+pub(crate) async fn portal_rate_limit(
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some((bucket, rate)) =
+        portal_bucket_for(request.method(), request.uri().path())
+    else {
+        return next.run(request).await;
+    };
+    let Some(ip) = portal_client_ip(&request) else {
+        return next.run(request).await;
+    };
+    let verdict = {
+        let mut counters =
+            COUNTERS.lock().expect("rate-limit counters poisoned");
+        consume(&mut counters, bucket, rate, ip, Instant::now())
+    };
+    match verdict {
+        Ok(()) => next.run(request).await,
+        Err(retry_after) => {
+            tracing::warn!(bucket, %ip, retry_after, "portal authentication attempt rate limited");
+            let mut response = error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_requests",
+                &format!("too many attempts; retry in {retry_after} seconds"),
+            );
+            if let Ok(value) = HeaderValue::from_str(&retry_after.to_string()) {
+                response.headers_mut().insert(header::RETRY_AFTER, value);
+            }
+            response
+        },
+    }
+}
+
 pub(crate) async fn auth_rate_limit(request: Request, next: Next) -> Response {
     let Some((bucket, rate)) =
         bucket_for(request.method(), request.uri().path())
