@@ -278,6 +278,8 @@ struct AuthCodePayload {
     redirect_uri: String,
     nonce: String,
     code_challenge: String,
+    #[serde(default)]
+    token_version: Option<i64>,
     claims: Map<String, Value>,
 }
 
@@ -1828,6 +1830,18 @@ struct OidcCallbackQuery {
     error: Option<String>,
 }
 
+fn clear_external_state_cookie(
+    mut response: Response,
+    settings: &PortalSettings,
+    cookie_name: &str,
+) -> Response {
+    let clear = external_state_cookie(settings, cookie_name, "", 0);
+    if let Ok(value) = HeaderValue::from_str(&clear) {
+        response.headers_mut().append(header::SET_COOKIE, value);
+    }
+    response
+}
+
 async fn external_oidc_callback(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1839,6 +1853,28 @@ async fn external_oidc_callback(
             "Unified auth is not enabled",
         );
     };
+    let state_value = query.state.clone();
+    let response =
+        external_oidc_callback_inner(&state, &settings, &headers, query)
+            .await;
+    if let Some(state_value) = state_value {
+        let cookie_name =
+            external_state_cookie_name(&state_value, &settings);
+        return clear_external_state_cookie(
+            response,
+            &settings,
+            &cookie_name,
+        );
+    }
+    response
+}
+
+async fn external_oidc_callback_inner(
+    state: &AppState,
+    settings: &PortalSettings,
+    headers: &HeaderMap,
+    query: OidcCallbackQuery,
+) -> Response {
     if !settings.allows_oidc() {
         return text_response(StatusCode::FORBIDDEN, "OIDC login is disabled");
     }
@@ -1849,8 +1885,8 @@ async fn external_oidc_callback(
     let (Some(code), Some(state_value)) = (query.code, query.state) else {
         return text_response(StatusCode::BAD_REQUEST, "Missing code or state");
     };
-    let cookie_name = external_state_cookie_name(&state_value, &settings);
-    let Some(cookie_state) = cookie_value(&headers, &cookie_name) else {
+    let cookie_name = external_state_cookie_name(&state_value, settings);
+    let Some(cookie_state) = cookie_value(headers, &cookie_name) else {
         return text_response(
             StatusCode::BAD_REQUEST,
             "Missing login state cookie",
@@ -2015,16 +2051,11 @@ async fn external_oidc_callback(
         name,
         claims: session_claims,
     };
-    match create_session_cookie(&state, &settings, &session).await {
+    match create_session_cookie(state, settings, &session).await {
         Ok(cookie) => {
             let next = safe_next(Some(&stored.next));
             let mut response = Redirect::to(&next).into_response();
             if let Ok(value) = HeaderValue::from_str(&cookie) {
-                response.headers_mut().append(header::SET_COOKIE, value);
-            }
-            let clear_state =
-                external_state_cookie(&settings, &cookie_name, "", 0);
-            if let Ok(value) = HeaderValue::from_str(&clear_state) {
                 response.headers_mut().append(header::SET_COOKIE, value);
             }
             response
@@ -2452,6 +2483,7 @@ async fn authorize(
         redirect_uri: query.redirect_uri.clone(),
         nonce: query.nonce.clone(),
         code_challenge: query.code_challenge.clone(),
+        token_version: session.token_version,
         claims,
     };
     let now = Utc::now();
@@ -2578,6 +2610,7 @@ async fn token(
             "Invalid authorization code",
         );
     };
+    let code_visitor_id = row.visitor_id;
     let expected_client_id = site_client_id(site_id);
     let expected_secret = site_client_secret(&settings.client_secret, site_id);
     let valid_client_id = client_id == expected_client_id;
@@ -2620,19 +2653,77 @@ async fn token(
             "PKCE verification failed",
         );
     }
-    // Consume only after all client, redirect_uri and PKCE checks pass. The
-    // delete is atomic: concurrent valid exchanges still yield one winner.
-    match visitor_auth_state::Entity::delete_by_id(code_hash)
-        .exec(&state.db)
+    // Re-check account, site grant and site OIDC configuration before signing
+    // any token: an administrator may have revoked them since authorize().
+    let site_oidc = match site_oidc::Entity::find()
+        .filter(site_oidc::Column::SiteId.eq(site_id))
+        .one(&state.db)
         .await
     {
-        Ok(result) if result.rows_affected == 1 => {},
-        _ => {
+        Ok(Some(row)) => row,
+        Ok(None) => {
             return text_response(
                 StatusCode::BAD_REQUEST,
-                "Authorization code already used",
+                "Application authorization is no longer valid",
             )
         },
+        Err(err) => {
+            tracing::error!(error = %err, "unified auth token site lookup failed");
+            return text_response(StatusCode::INTERNAL_SERVER_ERROR, "Login failed");
+        },
+    };
+    if !site_oidc.enabled
+        || site_oidc.provider_id != Some(*BUILTIN_PROVIDER_ID)
+        || !matches!(site_oidc.auth_mode.as_str(), "oidc" | "both")
+    {
+        return text_response(
+            StatusCode::BAD_REQUEST,
+            "Application authorization is no longer valid",
+        );
+    }
+    if let Some(visitor_id) = code_visitor_id {
+        let visitor = match site_visitor::Entity::find_by_id(visitor_id)
+            .one(&state.db)
+            .await
+        {
+            Ok(Some(visitor)) => visitor,
+            Ok(None) => {
+                return text_response(
+                    StatusCode::BAD_REQUEST,
+                    "Account authorization is no longer valid",
+                )
+            },
+            Err(err) => {
+                tracing::error!(error = %err, "unified auth token visitor lookup failed");
+                return text_response(StatusCode::INTERNAL_SERVER_ERROR, "Login failed");
+            },
+        };
+        if visitor.disabled
+            || payload.token_version != Some(visitor.token_version)
+        {
+            return text_response(
+                StatusCode::BAD_REQUEST,
+                "Account authorization is no longer valid",
+            );
+        }
+        let granted = visitor_site_grant::Entity::find()
+            .filter(visitor_site_grant::Column::VisitorId.eq(visitor.id))
+            .filter(visitor_site_grant::Column::SiteId.eq(site_id))
+            .one(&state.db)
+            .await;
+        match granted {
+            Ok(Some(_)) => {},
+            Ok(None) => {
+                return text_response(
+                    StatusCode::BAD_REQUEST,
+                    "Account authorization is no longer valid",
+                )
+            },
+            Err(err) => {
+                tracing::error!(error = %err, "unified auth token grant lookup failed");
+                return text_response(StatusCode::INTERNAL_SERVER_ERROR, "Login failed");
+            },
+        }
     }
     let private_der =
         match URL_SAFE_NO_PAD.decode(&settings.private_key_der_b64) {
@@ -2677,6 +2768,24 @@ async fn token(
         Ok(token) => token,
         Err(response) => return response,
     };
+    // Consume only after all validation and token preparation succeed. The
+    // delete is atomic: concurrent valid exchanges still yield one winner.
+    match visitor_auth_state::Entity::delete_by_id(code_hash)
+        .exec(&state.db)
+        .await
+    {
+        Ok(result) if result.rows_affected == 1 => {},
+        Ok(_) => {
+            return text_response(
+                StatusCode::BAD_REQUEST,
+                "Authorization code already used",
+            )
+        },
+        Err(err) => {
+            tracing::error!(error = %err, "unified auth code consume failed");
+            return text_response(StatusCode::INTERNAL_SERVER_ERROR, "Login failed");
+        },
+    }
     let mut response = Json(json!({
         "access_token": access_token,
         "token_type": "Bearer",
