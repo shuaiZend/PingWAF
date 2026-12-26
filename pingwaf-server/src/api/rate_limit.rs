@@ -531,10 +531,7 @@ mod tests {
             axum::http::HeaderName::from_static("x-forwarded-for"),
             "198.51.100.1, not-an-address".parse().unwrap(),
         );
-        assert_eq!(
-            portal_client_ip(&malformed_tail),
-            Some(ip("127.0.0.1"))
-        );
+        assert_eq!(portal_client_ip(&malformed_tail), Some(ip("127.0.0.1")));
     }
 
     #[test]
