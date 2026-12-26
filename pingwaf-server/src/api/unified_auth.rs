@@ -818,8 +818,7 @@ async fn load_settings_by_db(
     let Some(row) = row else {
         return Ok(PortalSettings::default());
     };
-    serde_json::from_str(&row.value)
-        .map_err(ApiError::internal_generic)
+    serde_json::from_str(&row.value).map_err(ApiError::internal_generic)
 }
 
 pub(crate) async fn enabled_in_db(
@@ -874,8 +873,8 @@ async fn save_settings(
     state: &AppState,
     settings: &PortalSettings,
 ) -> Result<(), ApiError> {
-    let value = serde_json::to_string(settings)
-        .map_err(ApiError::internal_generic)?;
+    let value =
+        serde_json::to_string(settings).map_err(ApiError::internal_generic)?;
     let now = Utc::now();
     let existing = instance_setting::Entity::find_by_id(SETTINGS_KEY)
         .one(&state.db)
