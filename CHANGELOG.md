@@ -20,7 +20,9 @@ verbatim for reference and attribution, and is not maintained here.
   provider only needs the portal's single callback URL. Configure it from
   **Site auth → Unified authentication**. Sessions are revoked when their login
   method is disabled, and external subjects are bound to both provider and
-  issuer; production cookies use the `__Host-` prefix.
+  issuer; production cookies use the `__Host-` prefix. Portal rate limiting
+  keys on proxy headers only from a trusted loopback frontend that overwrites
+  `X-Real-IP`/`X-Forwarded-For` (see the user guide's Nginx example).
 
 ## [PingWAF 0.33.40] — 2026-12-24
 
