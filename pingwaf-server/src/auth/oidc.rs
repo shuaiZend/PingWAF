@@ -26,7 +26,6 @@ pub struct Discovery {
     pub end_session_endpoint: Option<String>,
 }
 
-
 /// The provider settings needed by the OIDC client, independent of which
 /// table the provider was loaded from (console or site authentication).
 #[derive(Clone, Debug)]
@@ -125,10 +124,8 @@ pub async fn discover_config(
         &discovery.authorization_endpoint,
         config.allow_insecure_http,
     )?;
-    let _ =
-        endpoint_ok(&discovery.token_endpoint, config.allow_insecure_http)?;
-    let _ =
-        endpoint_ok(&discovery.jwks_uri, config.allow_insecure_http)?;
+    let _ = endpoint_ok(&discovery.token_endpoint, config.allow_insecure_http)?;
+    let _ = endpoint_ok(&discovery.jwks_uri, config.allow_insecure_http)?;
     Ok(discovery)
 }
 /// Exchanges an authorization code for tokens.
@@ -211,9 +208,7 @@ pub async fn jwks(
     fetch_jwks(discovery).await
 }
 
-pub async fn fetch_jwks(
-    discovery: &Discovery,
-) -> Result<JwkSet, OidcError> {
+pub async fn fetch_jwks(discovery: &Discovery) -> Result<JwkSet, OidcError> {
     let response = client()?.get(&discovery.jwks_uri).send().await?;
     if !response.status().is_success() {
         return Err(OidcError(format!(

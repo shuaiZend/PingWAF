@@ -342,9 +342,8 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
             "unified auth portal address must be loopback, got {portal_socket}"
         ));
     }
-    let portal_listener = TcpListener::bind(portal_socket)
-        .await
-        .map_err(|err| {
+    let portal_listener =
+        TcpListener::bind(portal_socket).await.map_err(|err| {
             anyhow::anyhow!(
                 "failed to bind unified auth portal {portal_socket}: {err}"
             )

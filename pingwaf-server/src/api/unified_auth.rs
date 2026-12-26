@@ -16,28 +16,28 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine;
 use chrono::{Duration, Utc};
-use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use ring::hmac;
 use ring::rand::SystemRandom;
-use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait,
     QueryFilter, Set,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::api::error::ApiError;
 use crate::api::rate_limit;
 use crate::api::state::AppState;
-use crate::auth::AdminUser;
 use crate::auth::oidc::{self, OidcClientConfig};
 use crate::auth::password::verify_password_offloaded;
+use crate::auth::AdminUser;
 use crate::models::{
     instance_setting, oidc_provider, site, site_oidc, site_ssl, site_visitor,
     visitor_auth_state, visitor_site_grant,
@@ -247,10 +247,7 @@ struct AuthCodePayload {
 
 /// Routes contributed to `/api/v1` for the console.
 pub fn routes() -> Router<AppState> {
-    Router::new().route(
-        "/unified-auth",
-        get(get_settings).put(update_settings),
-    )
+    Router::new().route("/unified-auth", get(get_settings).put(update_settings))
 }
 
 pub fn portal_upstream() -> String {
@@ -323,7 +320,10 @@ async fn update_settings(
         if settings.auth_mode.is_empty() {
             settings.auth_mode = "both".to_string();
         }
-        if settings.allows_local() && settings.auth_mode == "local" && settings.provider_id.is_some() {
+        if settings.allows_local()
+            && settings.auth_mode == "local"
+            && settings.provider_id.is_some()
+        {
             // Keep the stored provider, but only require it when OIDC is on.
         }
         if settings.allows_oidc() {
@@ -352,11 +352,13 @@ async fn update_settings(
                     "the selected OIDC provider is disabled".to_string(),
                 ));
             }
-            let issuer_url = url::Url::parse(&provider.issuer).map_err(|_| {
-                ApiError::BadRequest(
-                    "the selected OIDC provider issuer is invalid".to_string(),
-                )
-            })?;
+            let issuer_url =
+                url::Url::parse(&provider.issuer).map_err(|_| {
+                    ApiError::BadRequest(
+                        "the selected OIDC provider issuer is invalid"
+                            .to_string(),
+                    )
+                })?;
             if !issuer_url.username().is_empty()
                 || issuer_url.password().is_some()
             {
@@ -366,10 +368,7 @@ async fn update_settings(
                 ));
             }
             if issuer_url.scheme() == "http"
-                && !issuer_url
-                    .host_str()
-                    .map(is_loopback_host)
-                    .unwrap_or(false)
+                && !issuer_url.host_str().map(is_loopback_host).unwrap_or(false)
             {
                 return Err(ApiError::BadRequest(
                     "the selected OIDC provider issuer must use HTTPS (HTTP is only allowed for localhost)"
@@ -384,12 +383,8 @@ async fn update_settings(
     upsert_builtin_provider(&state, &settings).await?;
 
     for site_id in referencing_sites(&state, *BUILTIN_PROVIDER_ID).await? {
-        crate::grpc::notify_config_changed(
-            &state,
-            site_id,
-            Some(&admin.email),
-        )
-        .await;
+        crate::grpc::notify_config_changed(&state, site_id, Some(&admin.email))
+            .await;
     }
 
     Ok(Json(view_of(&settings)))
@@ -424,13 +419,12 @@ fn normalize_public_url(raw: &str) -> Result<String, ApiError> {
     if value.is_empty() {
         return Ok(String::new());
     }
-    let candidate = if value.starts_with("http://")
-        || value.starts_with("https://")
-    {
-        value.to_string()
-    } else {
-        format!("https://{value}")
-    };
+    let candidate =
+        if value.starts_with("http://") || value.starts_with("https://") {
+            value.to_string()
+        } else {
+            format!("https://{value}")
+        };
     let mut url = url::Url::parse(&candidate).map_err(|_| {
         ApiError::BadRequest(
             "domain must be a domain or absolute http(s) URL".to_string(),
@@ -499,10 +493,7 @@ fn random_token(bytes: usize) -> Result<String, ApiError> {
 
 fn random_token_or_error(bytes: usize) -> Result<String, Response> {
     random_token(bytes).map_err(|_| {
-        text_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Internal error",
-        )
+        text_response(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
     })
 }
 
@@ -553,7 +544,9 @@ pub(crate) async fn configure_builtin_provider(
     provider.scopes = json!(["openid", "profile", "email"]);
 }
 
-fn ensure_portal_material(settings: &mut PortalSettings) -> Result<(), ApiError> {
+fn ensure_portal_material(
+    settings: &mut PortalSettings,
+) -> Result<(), ApiError> {
     if settings.client_id.is_empty() {
         settings.client_id = PORTAL_CLIENT_ID.to_string();
     }
@@ -566,11 +559,9 @@ fn ensure_portal_material(settings: &mut PortalSettings) -> Result<(), ApiError>
         || settings.kid.is_empty()
     {
         let rng = SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(
-            &ECDSA_P256_SHA256_ASN1_SIGNING,
-            &rng,
-        )
-        .map_err(|err| ApiError::internal_generic(err))?;
+        let pkcs8 =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
+                .map_err(|err| ApiError::internal_generic(err))?;
         let key_pair = EcdsaKeyPair::from_pkcs8(
             &ECDSA_P256_SHA256_ASN1_SIGNING,
             pkcs8.as_ref(),
@@ -583,8 +574,7 @@ fn ensure_portal_material(settings: &mut PortalSettings) -> Result<(), ApiError>
                 "unexpected EC public key format".to_string(),
             ));
         }
-        settings.private_key_der_b64 =
-            URL_SAFE_NO_PAD.encode(pkcs8.as_ref());
+        settings.private_key_der_b64 = URL_SAFE_NO_PAD.encode(pkcs8.as_ref());
         settings.jwk_x = URL_SAFE_NO_PAD.encode(&public[1..33]);
         settings.jwk_y = URL_SAFE_NO_PAD.encode(&public[33..65]);
         settings.kid = random_token(12)?;
@@ -657,10 +647,9 @@ async fn upsert_builtin_provider(
     let now = Utc::now();
     let issuer = settings.issuer();
     let scopes = serde_json::json!(["openid", "profile", "email"]);
-    let existing =
-        oidc_provider::Entity::find_by_id(*BUILTIN_PROVIDER_ID)
-            .one(&state.db)
-            .await?;
+    let existing = oidc_provider::Entity::find_by_id(*BUILTIN_PROVIDER_ID)
+        .one(&state.db)
+        .await?;
     if let Some(row) = existing {
         let mut active: oidc_provider::ActiveModel = row.into();
         active.name = Set(BUILTIN_PROVIDER_NAME.to_string());
@@ -711,27 +700,23 @@ fn html_escape(value: &str) -> String {
 
 fn html_response(status: StatusCode, body: String) -> Response {
     let mut response = (status, Html(body)).into_response();
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
-    response.headers_mut().insert(
-        header::X_FRAME_OPTIONS,
-        HeaderValue::from_static("DENY"),
-    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+        .headers_mut()
+        .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     response
 }
 
 fn text_response(status: StatusCode, body: &str) -> Response {
     let mut response = (status, body.to_string()).into_response();
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
-    response.headers_mut().insert(
-        header::X_FRAME_OPTIONS,
-        HeaderValue::from_static("DENY"),
-    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+        .headers_mut()
+        .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     response
 }
 
@@ -758,8 +743,16 @@ fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(|(_, value)| value.to_string())
 }
 
-fn session_cookie(settings: &PortalSettings, value: &str, max_age: i64) -> String {
-    let secure = if settings.secure_cookie() { "; Secure" } else { "" };
+fn session_cookie(
+    settings: &PortalSettings,
+    value: &str,
+    max_age: i64,
+) -> String {
+    let secure = if settings.secure_cookie() {
+        "; Secure"
+    } else {
+        ""
+    };
     format!(
         "{SESSION_COOKIE}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"
     )
@@ -771,7 +764,11 @@ fn external_state_cookie(
     value: &str,
     max_age: i64,
 ) -> String {
-    let secure = if settings.secure_cookie() { "; Secure" } else { "" };
+    let secure = if settings.secure_cookie() {
+        "; Secure"
+    } else {
+        ""
+    };
     format!(
         "{name}={value}; Path=/login/oidc/callback; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"
     )
@@ -786,7 +783,10 @@ async fn root_page(
     headers: HeaderMap,
 ) -> Response {
     let Ok(settings) = load_enabled_settings(&state).await else {
-        return text_response(StatusCode::NOT_FOUND, "Unified auth is not enabled");
+        return text_response(
+            StatusCode::NOT_FOUND,
+            "Unified auth is not enabled",
+        );
     };
     if let Ok(Some(session)) = load_session(&state, &settings, &headers).await {
         return render_portal_home(&session);
@@ -800,7 +800,10 @@ async fn login_page(
     headers: HeaderMap,
 ) -> Response {
     let Ok(settings) = load_enabled_settings(&state).await else {
-        return text_response(StatusCode::NOT_FOUND, "Unified auth is not enabled");
+        return text_response(
+            StatusCode::NOT_FOUND,
+            "Unified auth is not enabled",
+        );
     };
     let next = safe_next(query.get("next").map(String::as_str));
     if let Ok(Some(session)) = load_session(&state, &settings, &headers).await {
@@ -826,7 +829,10 @@ async fn login_post(
     Form(form): Form<PasswordForm>,
 ) -> Response {
     let Ok(settings) = load_enabled_settings(&state).await else {
-        return text_response(StatusCode::NOT_FOUND, "Unified auth is not enabled");
+        return text_response(
+            StatusCode::NOT_FOUND,
+            "Unified auth is not enabled",
+        );
     };
     if !settings.allows_local() {
         return html_response(
@@ -837,8 +843,13 @@ async fn login_post(
     let next = safe_next(Some(&form.next));
     let email = form.email.trim().to_ascii_lowercase();
     if email.is_empty() || form.password.is_empty() {
-        let page = render_login_page(&state, &settings, &next, "Email and password are required.")
-            .await;
+        let page = render_login_page(
+            &state,
+            &settings,
+            &next,
+            "Email and password are required.",
+        )
+        .await;
         return html_response(StatusCode::BAD_REQUEST, page);
     }
     let visitor = site_visitor::Entity::find()
@@ -862,13 +873,23 @@ async fn login_post(
             (*dummy_password_hash()).clone(),
         )
         .await;
-        let page = render_login_page(&state, &settings, &next, "Email or password is incorrect.")
-            .await;
+        let page = render_login_page(
+            &state,
+            &settings,
+            &next,
+            "Email or password is incorrect.",
+        )
+        .await;
         return html_response(StatusCode::UNAUTHORIZED, page);
     };
     if visitor.disabled {
-        let page = render_login_page(&state, &settings, &next, "This account is disabled.")
-            .await;
+        let page = render_login_page(
+            &state,
+            &settings,
+            &next,
+            "This account is disabled.",
+        )
+        .await;
         return html_response(StatusCode::FORBIDDEN, page);
     }
     let valid = verify_password_offloaded(
@@ -878,8 +899,13 @@ async fn login_post(
     .await
     .unwrap_or(false);
     if !valid {
-        let page = render_login_page(&state, &settings, &next, "Email or password is incorrect.")
-            .await;
+        let page = render_login_page(
+            &state,
+            &settings,
+            &next,
+            "Email or password is incorrect.",
+        )
+        .await;
         return html_response(StatusCode::UNAUTHORIZED, page);
     }
     let subject = format!("local:{}", visitor.id);
@@ -931,7 +957,9 @@ async fn render_login_page(
 ) -> String {
     let mut provider_name = String::new();
     if settings.allows_oidc() {
-        if let Ok(Some(provider)) = load_external_provider(state, settings).await {
+        if let Ok(Some(provider)) =
+            load_external_provider(state, settings).await
+        {
             provider_name = provider.name.clone();
         }
     }
@@ -1009,10 +1037,7 @@ async fn load_external_provider(
         .await?)
 }
 
-async fn logout(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Response {
+async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let settings = load_settings_or_default(&state).await.unwrap_or_default();
     if let Some(session_id) = cookie_value(&headers, SESSION_COOKIE) {
         let _ = visitor_auth_state::Entity::delete_by_id(session_id)
@@ -1082,7 +1107,10 @@ async fn external_oidc_start(
     Query(query): Query<OidcStartQuery>,
 ) -> Response {
     let Ok(settings) = load_enabled_settings(&state).await else {
-        return text_response(StatusCode::NOT_FOUND, "Unified auth is not enabled");
+        return text_response(
+            StatusCode::NOT_FOUND,
+            "Unified auth is not enabled",
+        );
     };
     if !settings.allows_oidc() {
         return text_response(StatusCode::FORBIDDEN, "OIDC login is disabled");
@@ -1107,7 +1135,10 @@ async fn external_oidc_start(
         Ok(discovery) => discovery,
         Err(err) => {
             tracing::warn!(error = %err, "unified auth external OIDC discovery failed");
-            return text_response(StatusCode::BAD_GATEWAY, "OIDC discovery failed");
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                "OIDC discovery failed",
+            );
         },
     };
     let state_value = match random_token_or_error(32) {
@@ -1142,16 +1173,28 @@ async fn external_oidc_start(
     .await;
     if let Err(err) = created_state {
         tracing::error!(error = %err, "unified auth could not store OIDC state");
-        return text_response(StatusCode::INTERNAL_SERVER_ERROR, "Login failed");
+        return text_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Login failed",
+        );
     }
     let mut url = match url::Url::parse(&discovery.authorization_endpoint) {
         Ok(url) => url,
         Err(_) => {
-            return text_response(StatusCode::BAD_GATEWAY, "Invalid OIDC endpoint");
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                "Invalid OIDC endpoint",
+            );
         },
     };
     let scopes: Vec<String> = serde_json::from_value(provider.scopes.clone())
-        .unwrap_or_else(|_| vec!["openid".to_string(), "profile".to_string(), "email".to_string()]);
+        .unwrap_or_else(|_| {
+            vec![
+                "openid".to_string(),
+                "profile".to_string(),
+                "email".to_string(),
+            ]
+        });
     let redirect_uri = format!("{}/login/oidc/callback", settings.issuer());
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     {
@@ -1193,7 +1236,10 @@ async fn external_oidc_callback(
     Query(query): Query<OidcCallbackQuery>,
 ) -> Response {
     let Ok(settings) = load_enabled_settings(&state).await else {
-        return text_response(StatusCode::NOT_FOUND, "Unified auth is not enabled");
+        return text_response(
+            StatusCode::NOT_FOUND,
+            "Unified auth is not enabled",
+        );
     };
     if let Some(error) = query.error {
         tracing::warn!(%error, "unified auth external OIDC provider returned error");
@@ -1204,17 +1250,28 @@ async fn external_oidc_callback(
     };
     let cookie_name = external_state_cookie_name(&state_value);
     let Some(cookie_state) = cookie_value(&headers, &cookie_name) else {
-        return text_response(StatusCode::BAD_REQUEST, "Missing login state cookie");
+        return text_response(
+            StatusCode::BAD_REQUEST,
+            "Missing login state cookie",
+        );
     };
     if cookie_state != state_value {
-        return text_response(StatusCode::BAD_REQUEST, "Login state does not match");
+        return text_response(
+            StatusCode::BAD_REQUEST,
+            "Login state does not match",
+        );
     }
     let row = match visitor_auth_state::Entity::find_by_id(state_value.clone())
         .one(&state.db)
         .await
     {
         Ok(Some(row)) => row,
-        _ => return text_response(StatusCode::BAD_REQUEST, "Unknown login state"),
+        _ => {
+            return text_response(
+                StatusCode::BAD_REQUEST,
+                "Unknown login state",
+            )
+        },
     };
     if row.kind != STATE_KIND_OIDC_STATE || row.expires_at <= Utc::now() {
         return text_response(StatusCode::BAD_REQUEST, "Expired login state");
@@ -1224,11 +1281,21 @@ async fn external_oidc_callback(
         .await;
     match deleted {
         Ok(result) if result.rows_affected == 1 => {},
-        _ => return text_response(StatusCode::BAD_REQUEST, "Login state already used"),
+        _ => {
+            return text_response(
+                StatusCode::BAD_REQUEST,
+                "Login state already used",
+            )
+        },
     }
     let stored: ExternalOidcState = match serde_json::from_value(row.payload) {
         Ok(value) => value,
-        Err(_) => return text_response(StatusCode::BAD_REQUEST, "Invalid login state"),
+        Err(_) => {
+            return text_response(
+                StatusCode::BAD_REQUEST,
+                "Invalid login state",
+            )
+        },
     };
     let provider = match oidc_provider::Entity::find_by_id(stored.provider_id)
         .one(&state.db)
@@ -1236,7 +1303,10 @@ async fn external_oidc_callback(
     {
         Ok(Some(provider)) if provider.enabled => provider,
         _ => {
-            return text_response(StatusCode::FORBIDDEN, "OIDC provider is disabled");
+            return text_response(
+                StatusCode::FORBIDDEN,
+                "OIDC provider is disabled",
+            );
         },
     };
     let config = OidcClientConfig {
@@ -1247,7 +1317,12 @@ async fn external_oidc_callback(
     };
     let discovery = match oidc::discover_config(&config).await {
         Ok(discovery) => discovery,
-        Err(_) => return text_response(StatusCode::BAD_GATEWAY, "OIDC discovery failed"),
+        Err(_) => {
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                "OIDC discovery failed",
+            )
+        },
     };
     let redirect_uri = format!("{}/login/oidc/callback", settings.issuer());
     let tokens = match oidc::exchange_code_config(
@@ -1270,7 +1345,9 @@ async fn external_oidc_callback(
     };
     let jwks = match oidc::fetch_jwks(&discovery).await {
         Ok(jwks) => jwks,
-        Err(_) => return text_response(StatusCode::BAD_GATEWAY, "JWKS fetch failed"),
+        Err(_) => {
+            return text_response(StatusCode::BAD_GATEWAY, "JWKS fetch failed")
+        },
     };
     let claims = match oidc::validate_id_token_config(
         &config,
@@ -1293,7 +1370,10 @@ async fn external_oidc_callback(
         .unwrap_or_default()
         .to_string();
     if upstream_sub.is_empty() {
-        return text_response(StatusCode::BAD_GATEWAY, "ID token has no subject");
+        return text_response(
+            StatusCode::BAD_GATEWAY,
+            "ID token has no subject",
+        );
     }
     let sub = format!("oidc:{}:{upstream_sub}", provider.id);
     let mut session_claims = claims_obj.clone();
@@ -1329,13 +1409,16 @@ async fn external_oidc_callback(
         Err(err) => {
             tracing::error!(error = %err, "unified auth session create failed");
             text_response(StatusCode::INTERNAL_SERVER_ERROR, "Login failed")
-        }
+        },
     }
 }
 
 async fn discovery(State(state): State<AppState>) -> Response {
     let Ok(settings) = load_enabled_settings(&state).await else {
-        return text_response(StatusCode::NOT_FOUND, "Unified auth is not enabled");
+        return text_response(
+            StatusCode::NOT_FOUND,
+            "Unified auth is not enabled",
+        );
     };
     let issuer = settings.issuer();
     Json(json!({
@@ -1355,7 +1438,10 @@ async fn discovery(State(state): State<AppState>) -> Response {
 
 async fn jwks(State(state): State<AppState>) -> Response {
     let Ok(settings) = load_enabled_settings(&state).await else {
-        return text_response(StatusCode::NOT_FOUND, "Unified auth is not enabled");
+        return text_response(
+            StatusCode::NOT_FOUND,
+            "Unified auth is not enabled",
+        );
     };
     Json(json!({
         "keys": [{
@@ -1400,8 +1486,7 @@ fn expected_redirect_uri(
     if !configured_redirect_url.is_empty() {
         let configured = url::Url::parse(configured_redirect_url)
             .map_err(|_| "Site redirect_url is invalid".to_string())?;
-        if !configured.username().is_empty()
-            || configured.password().is_some()
+        if !configured.username().is_empty() || configured.password().is_some()
         {
             return Err(
                 "Site redirect_url must not contain credentials".to_string()
@@ -1416,22 +1501,31 @@ async fn resolve_authorize_target(
     state: &AppState,
     _settings: &PortalSettings,
     query: &AuthorizeQuery,
-) -> Result<(site::Model, site_oidc::Model, HashSet<String>, HashSet<String>), Response>
-{
+) -> Result<
+    (
+        site::Model,
+        site_oidc::Model,
+        HashSet<String>,
+        HashSet<String>,
+    ),
+    Response,
+> {
     if query.response_type != "code" {
         return Err(text_response(
             StatusCode::BAD_REQUEST,
             "Only response_type=code is supported",
         ));
     }
-    if query.code_challenge.is_empty() || query.code_challenge_method != "S256" {
+    if query.code_challenge.is_empty() || query.code_challenge_method != "S256"
+    {
         return Err(text_response(
             StatusCode::BAD_REQUEST,
             "PKCE S256 code_challenge is required",
         ));
     }
-    let scopes = parse_requested_scopes(&query.scope)
-        .map_err(|err| text_response(StatusCode::BAD_REQUEST, &err.to_string()))?;
+    let scopes = parse_requested_scopes(&query.scope).map_err(|err| {
+        text_response(StatusCode::BAD_REQUEST, &err.to_string())
+    })?;
     let parsed = match url::Url::parse(&query.redirect_uri) {
         Ok(url) => url,
         Err(_) => {
@@ -1486,7 +1580,8 @@ async fn resolve_authorize_target(
                     tracing::error!(error = %err, "unified auth site lookup failed");
                     text_response(StatusCode::INTERNAL_SERVER_ERROR, "Login failed")
                 })?;
-            let ids: Vec<Uuid> = unified.into_iter().map(|row| row.site_id).collect();
+            let ids: Vec<Uuid> =
+                unified.into_iter().map(|row| row.site_id).collect();
             if ids.is_empty() {
                 None
             } else {
@@ -1536,7 +1631,10 @@ async fn resolve_authorize_target(
         ));
     }
     if query.client_id != site_client_id(site.id) {
-        return Err(text_response(StatusCode::BAD_REQUEST, "Unknown client_id"));
+        return Err(text_response(
+            StatusCode::BAD_REQUEST,
+            "Unknown client_id",
+        ));
     }
     let scheme = if oidc.redirect_url.is_empty() {
         let ssl = site_ssl::Entity::find()
@@ -1577,7 +1675,10 @@ async fn authorize(
     Query(query): Query<AuthorizeQuery>,
 ) -> Response {
     let Ok(settings) = load_enabled_settings(&state).await else {
-        return text_response(StatusCode::NOT_FOUND, "Unified auth is not enabled");
+        return text_response(
+            StatusCode::NOT_FOUND,
+            "Unified auth is not enabled",
+        );
     };
     let (site, _oidc, scopes, extra_claims) =
         match resolve_authorize_target(&state, &settings, &query).await {
@@ -1612,7 +1713,12 @@ async fn authorize(
             .await
         {
             Ok(Some(visitor)) => visitor,
-            _ => return text_response(StatusCode::UNAUTHORIZED, "Account not found"),
+            _ => {
+                return text_response(
+                    StatusCode::UNAUTHORIZED,
+                    "Account not found",
+                )
+            },
         };
         if visitor.disabled
             || session.token_version != Some(visitor.token_version)
@@ -1637,14 +1743,10 @@ async fn authorize(
             "sub".to_string(),
             Value::String(format!("local:{}", visitor.id)),
         );
-        raw_claims.insert(
-            "email".to_string(),
-            Value::String(visitor.email.clone()),
-        );
-        raw_claims.insert(
-            "name".to_string(),
-            Value::String(visitor.name.clone()),
-        );
+        raw_claims
+            .insert("email".to_string(), Value::String(visitor.email.clone()));
+        raw_claims
+            .insert("name".to_string(), Value::String(visitor.name.clone()));
     } else {
         raw_claims = session.claims.clone();
         if !raw_claims.contains_key("sub")
@@ -1688,7 +1790,10 @@ async fn authorize(
     .await;
     if let Err(err) = inserted_code {
         tracing::error!(error = %err, "unified auth code insert failed");
-        return text_response(StatusCode::INTERNAL_SERVER_ERROR, "Login failed");
+        return text_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Login failed",
+        );
     }
     let Ok(mut redirect) = url::Url::parse(&query.redirect_uri) else {
         return text_response(StatusCode::BAD_REQUEST, "Invalid redirect_uri");
@@ -1722,7 +1827,9 @@ fn sha256_hex(value: &str) -> String {
 
 fn parse_basic_auth(headers: &HeaderMap) -> Option<(String, String)> {
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let encoded = raw.strip_prefix("Basic ").or_else(|| raw.strip_prefix("basic "))?;
+    let encoded = raw
+        .strip_prefix("Basic ")
+        .or_else(|| raw.strip_prefix("basic "))?;
     let decoded = STANDARD.decode(encoded.trim()).ok()?;
     let text = String::from_utf8(decoded).ok()?;
     let (id, secret) = text.split_once(':')?;
@@ -1754,57 +1861,86 @@ async fn token(
     Form(form): Form<TokenForm>,
 ) -> Response {
     let Ok(settings) = load_enabled_settings(&state).await else {
-        return text_response(StatusCode::NOT_FOUND, "Unified auth is not enabled");
+        return text_response(
+            StatusCode::NOT_FOUND,
+            "Unified auth is not enabled",
+        );
     };
     if form.grant_type != "authorization_code" || form.code.is_empty() {
         return text_response(StatusCode::BAD_REQUEST, "Unsupported grant");
     }
-    let (client_id, client_secret) = if let Some((id, secret)) = parse_basic_auth(&headers) {
-        (id, secret)
-    } else {
-        (form.client_id.clone(), form.client_secret.clone())
-    };
+    let (client_id, client_secret) =
+        if let Some((id, secret)) = parse_basic_auth(&headers) {
+            (id, secret)
+        } else {
+            (form.client_id.clone(), form.client_secret.clone())
+        };
     let code_hash = sha256_hex(&form.code);
     let row = match visitor_auth_state::Entity::find_by_id(code_hash.clone())
         .one(&state.db)
         .await
     {
         Ok(Some(row)) => row,
-        _ => return text_response(StatusCode::BAD_REQUEST, "Invalid authorization code"),
+        _ => {
+            return text_response(
+                StatusCode::BAD_REQUEST,
+                "Invalid authorization code",
+            )
+        },
     };
     if row.kind != STATE_KIND_AUTH_CODE || row.expires_at <= Utc::now() {
-        return text_response(StatusCode::BAD_REQUEST, "Expired authorization code");
+        return text_response(
+            StatusCode::BAD_REQUEST,
+            "Expired authorization code",
+        );
     }
     let Ok(site_id) = Uuid::parse_str(row.site_id.trim()) else {
-        return text_response(StatusCode::BAD_REQUEST, "Invalid authorization code");
+        return text_response(
+            StatusCode::BAD_REQUEST,
+            "Invalid authorization code",
+        );
     };
     let expected_client_id = site_client_id(site_id);
-    let expected_secret =
-        site_client_secret(&settings.client_secret, site_id);
+    let expected_secret = site_client_secret(&settings.client_secret, site_id);
     let valid_client_id = client_id == expected_client_id;
-    let valid_secret = constant_time_eq(
-        client_secret.as_bytes(),
-        expected_secret.as_bytes(),
-    );
+    let valid_secret =
+        constant_time_eq(client_secret.as_bytes(), expected_secret.as_bytes());
     if !valid_client_id || !valid_secret {
-        return text_response(StatusCode::UNAUTHORIZED, "Invalid client credentials");
+        return text_response(
+            StatusCode::UNAUTHORIZED,
+            "Invalid client credentials",
+        );
     }
     let payload: AuthCodePayload = match serde_json::from_value(row.payload) {
         Ok(value) => value,
-        Err(_) => return text_response(StatusCode::BAD_REQUEST, "Invalid authorization code"),
+        Err(_) => {
+            return text_response(
+                StatusCode::BAD_REQUEST,
+                "Invalid authorization code",
+            )
+        },
     };
-    if payload.client_id != client_id || payload.redirect_uri != form.redirect_uri {
-        return text_response(StatusCode::BAD_REQUEST, "redirect_uri or client mismatch");
+    if payload.client_id != client_id
+        || payload.redirect_uri != form.redirect_uri
+    {
+        return text_response(
+            StatusCode::BAD_REQUEST,
+            "redirect_uri or client mismatch",
+        );
     }
     if form.code_verifier.is_empty() {
         return text_response(StatusCode::BAD_REQUEST, "Missing code_verifier");
     }
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(form.code_verifier.as_bytes()));
+    let challenge =
+        URL_SAFE_NO_PAD.encode(Sha256::digest(form.code_verifier.as_bytes()));
     if !constant_time_eq(
         challenge.as_bytes(),
         payload.code_challenge.as_bytes(),
     ) {
-        return text_response(StatusCode::BAD_REQUEST, "PKCE verification failed");
+        return text_response(
+            StatusCode::BAD_REQUEST,
+            "PKCE verification failed",
+        );
     }
     // Consume only after all client, redirect_uri and PKCE checks pass. The
     // delete is atomic: concurrent valid exchanges still yield one winner.
@@ -1813,15 +1949,24 @@ async fn token(
         .await
     {
         Ok(result) if result.rows_affected == 1 => {},
-        _ => return text_response(StatusCode::BAD_REQUEST, "Authorization code already used"),
-    }
-    let private_der = match URL_SAFE_NO_PAD.decode(&settings.private_key_der_b64) {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            tracing::error!("unified auth private key is corrupt");
-            return text_response(StatusCode::INTERNAL_SERVER_ERROR, "Token signing failed");
+        _ => {
+            return text_response(
+                StatusCode::BAD_REQUEST,
+                "Authorization code already used",
+            )
         },
-    };
+    }
+    let private_der =
+        match URL_SAFE_NO_PAD.decode(&settings.private_key_der_b64) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                tracing::error!("unified auth private key is corrupt");
+                return text_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Token signing failed",
+                );
+            },
+        };
     let signing_key = EncodingKey::from_ec_der(&private_der);
     let mut id_claims = payload.claims;
     id_claims.insert("iss".to_string(), Value::String(settings.issuer()));
@@ -1836,12 +1981,19 @@ async fn token(
     }
     let mut header = Header::new(Algorithm::ES256);
     header.kid = Some(settings.kid.clone());
-    let id_token = match encode(&header, &Value::Object(id_claims), &signing_key) {
+    let id_token = match encode(
+        &header,
+        &Value::Object(id_claims),
+        &signing_key,
+    ) {
         Ok(token) => token,
         Err(err) => {
             tracing::error!(error = %err, "unified auth token signing failed");
-            return text_response(StatusCode::INTERNAL_SERVER_ERROR, "Token signing failed");
-        }
+            return text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Token signing failed",
+            );
+        },
     };
     let access_token = match random_token_or_error(32) {
         Ok(token) => token,
@@ -1854,10 +2006,9 @@ async fn token(
         "id_token": id_token
     }))
     .into_response();
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 
@@ -1961,7 +2112,10 @@ mod tests {
 
     #[test]
     fn next_is_restricted_to_portal_relative_paths() {
-        assert_eq!(safe_next(Some("/oauth2/authorize?x=1")), "/oauth2/authorize?x=1");
+        assert_eq!(
+            safe_next(Some("/oauth2/authorize?x=1")),
+            "/oauth2/authorize?x=1"
+        );
         assert_eq!(safe_next(Some("https://evil.example")), "/");
         assert_eq!(safe_next(Some("//evil.example")), "/");
     }
@@ -1974,7 +2128,9 @@ mod tests {
         assert!(!settings.client_secret.is_empty());
         assert_eq!(settings.jwk_x.len(), 43);
         assert_eq!(settings.jwk_y.len(), 43);
-        let der = URL_SAFE_NO_PAD.decode(&settings.private_key_der_b64).unwrap();
+        let der = URL_SAFE_NO_PAD
+            .decode(&settings.private_key_der_b64)
+            .unwrap();
         let key = EncodingKey::from_ec_der(&der);
         let mut header = Header::new(Algorithm::ES256);
         header.kid = Some(settings.kid.clone());
