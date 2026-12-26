@@ -242,6 +242,7 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
         cache_status: cache_status.clone(),
         control_tls: control_tls.clone(),
         protection: Arc::new(api::self_protection::SelfProtection::new()),
+        unified_auth: api::unified_auth::PortalRuntime::default(),
     };
 
     // All-in-one: the embedded data plane issues ACME certificates into its
@@ -325,6 +326,30 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
             "control plane HTTPS is disabled; passkeys require a secure origin, \
              so terminate TLS in front of this listener"
         );
+    }
+
+    // ── 6g. Unified auth portal (loopback only, started on demand) ──────────
+    // The portal is exposed publicly as a normal site whose upstream points
+    // at this loopback address; it must never be bound to a public interface
+    // directly. Deployments that have not enabled unified auth do not reserve
+    // the port at all.
+    match api::unified_auth::enabled_in_db(&db).await {
+        Ok(true) => {
+            if let Err(message) =
+                state.unified_auth.ensure_started(&state).await
+            {
+                tracing::error!(
+                    %message,
+                    "unified auth is enabled but its portal could not start; \
+                     fix the listener and save the settings again"
+                );
+            }
+        },
+        Ok(false) => {},
+        Err(err) => tracing::warn!(
+            error = %err,
+            "could not read unified auth settings; portal not started"
+        ),
     }
 
     // ── 7. HTTP (Axum) ───────────────────────────────────────────────────────

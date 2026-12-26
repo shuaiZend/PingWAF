@@ -10,6 +10,20 @@ verbatim for reference and attribution, and is not maintained here.
 
 ## [Unreleased]
 
+### Added
+
+- **Unified authentication portal.** A single portal domain can now front the
+  deployment's visitor password accounts and one external OIDC provider. The
+  portal runs on a loopback listener (default `127.0.0.1:9081`) and is exposed
+  through a normal site, for example `sso.pingwaf.local`; applications select the
+  generated **PingWAF Unified Auth** OIDC provider, so the external identity
+  provider only needs the portal's single callback URL. Configure it from
+  **Site auth → Unified authentication**. Sessions are revoked when their login
+  method is disabled, and external subjects are bound to both provider and
+  issuer; production cookies use the `__Host-` prefix. Portal rate limiting
+  keys on proxy headers only from a trusted loopback frontend that overwrites
+  `X-Real-IP`/`X-Forwarded-For` (see the user guide's Nginx example).
+
 ## [PingWAF 0.33.40] — 2026-12-24
 
 ### Security

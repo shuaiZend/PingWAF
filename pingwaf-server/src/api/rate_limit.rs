@@ -3,9 +3,16 @@
 //! Login, registration, token refresh and password change are the surfaces
 //! where a caller with no credentials can make the server spend a bcrypt
 //! hash per request; left unbounded they are the cheapest way to exhaust its
-//! CPU. Counts live in process memory and are keyed by the real TCP peer
-//! address, never by forwarding headers, so the limit cannot be dodged by
-//! spoofing `X-Forwarded-For`.
+//! CPU. Counts live in process memory. Console endpoints key on the real TCP
+//! peer address, never on forwarding headers, so their limit cannot be dodged
+//! by spoofing `X-Forwarded-For`.
+//!
+//! The unified-auth portal is the one deliberate exception: its listener is
+//! loopback-only and always sits behind a local reverse proxy (Nginx or a
+//! PingWAF site), so every request arrives from a loopback peer. The portal
+//! trusts `X-Real-IP` (then the right-most `X-Forwarded-For` hop) only from a
+//! loopback peer; that proxy MUST overwrite these headers rather than pass
+//! client-supplied values through, as documented in the user guide.
 //!
 //! The table is capped; entries expire with their own bucket's window, and
 //! when the cap is hit anyway the endpoints fail closed (429) rather than
@@ -66,6 +73,18 @@ const OIDC_CALLBACK: Rate = Rate {
 const OIDC_EXCHANGE: Rate = Rate {
     window: Duration::from_secs(60),
     limit: 30,
+};
+/// Unified authentication authorization requests per minute.
+const SSO_AUTHORIZE: Rate = Rate {
+    window: Duration::from_secs(60),
+    limit: 120,
+};
+/// Portal token exchanges happen server-to-server from site OIDC plugins, so
+/// many users can share one agent address; give the credential-verified
+/// endpoint a separate, higher bucket rather than reusing the console one.
+const SSO_TOKEN_EXCHANGE: Rate = Rate {
+    window: Duration::from_secs(60),
+    limit: 600,
 };
 /// Admin-started identity-link flows per minute.
 const OIDC_LINK: Rate = Rate {
@@ -253,6 +272,92 @@ pub(crate) fn consume_agent_registration(ip: IpAddr) -> Result<(), u64> {
 }
 
 /// `axum` middleware limiting the credential endpoints; see the module docs.
+fn portal_bucket_for(
+    method: &axum::http::Method,
+    path: &str,
+) -> Option<(&'static str, Rate)> {
+    match (method.as_str(), path) {
+        ("POST", "/login") => Some(("sso_login", LOGIN)),
+        ("GET", "/login/oidc/start") => Some(("sso_oidc_start", OIDC_START)),
+        ("GET", "/login/oidc/callback") => {
+            Some(("sso_oidc_callback", OIDC_CALLBACK))
+        },
+        ("POST", "/oauth2/token") => {
+            Some(("sso_oidc_exchange", SSO_TOKEN_EXCHANGE))
+        },
+        ("GET", "/oauth2/authorize") => {
+            Some(("sso_oidc_authorize", SSO_AUTHORIZE))
+        },
+        _ => None,
+    }
+}
+
+/// Client address for the portal, which always sits behind a local reverse
+/// proxy. Real clients arrive as loopback peers, so trust proxy headers only
+/// from loopback peers. `X-Forwarded-For` takes only the right-most hop (the
+/// one appended by the closest trusted proxy); a malformed tail falls back to
+/// the loopback peer instead of scanning earlier, client-influenced entries.
+fn portal_client_ip(request: &Request) -> Option<IpAddr> {
+    let peer = peer_addr(request).map(|addr| addr.ip());
+    match peer {
+        Some(ip) if ip.is_loopback() => {
+            if let Some(value) = request
+                .headers()
+                .get("x-real-ip")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.trim().parse::<IpAddr>().ok())
+            {
+                return Some(value);
+            }
+            if let Some(last) = request
+                .headers()
+                .get("x-forwarded-for")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.rsplit(',').next())
+                .and_then(|value| value.trim().parse::<IpAddr>().ok())
+            {
+                return Some(last);
+            }
+            Some(ip)
+        },
+        other => other,
+    }
+}
+
+pub(crate) async fn portal_rate_limit(
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some((bucket, rate)) =
+        portal_bucket_for(request.method(), request.uri().path())
+    else {
+        return next.run(request).await;
+    };
+    let Some(ip) = portal_client_ip(&request) else {
+        return next.run(request).await;
+    };
+    let verdict = {
+        let mut counters =
+            COUNTERS.lock().expect("rate-limit counters poisoned");
+        consume(&mut counters, bucket, rate, ip, Instant::now())
+    };
+    match verdict {
+        Ok(()) => next.run(request).await,
+        Err(retry_after) => {
+            tracing::warn!(bucket, %ip, retry_after, "portal authentication attempt rate limited");
+            let mut response = error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_requests",
+                &format!("too many attempts; retry in {retry_after} seconds"),
+            );
+            if let Ok(value) = HeaderValue::from_str(&retry_after.to_string()) {
+                response.headers_mut().insert(header::RETRY_AFTER, value);
+            }
+            response
+        },
+    }
+}
+
 pub(crate) async fn auth_rate_limit(request: Request, next: Next) -> Response {
     let Some((bucket, rate)) =
         bucket_for(request.method(), request.uri().path())
@@ -369,6 +474,64 @@ mod tests {
         assert!(bucket_for(&axum::http::Method::POST, "/auth/other").is_none());
         assert!(bucket_for(&axum::http::Method::PUT, "/auth/password/reset")
             .is_none());
+    }
+
+    #[test]
+    fn portal_credential_endpoints_have_their_own_buckets() {
+        assert_eq!(
+            portal_bucket_for(&axum::http::Method::POST, "/login")
+                .map(|(bucket, _)| bucket),
+            Some("sso_login")
+        );
+        assert_eq!(
+            portal_bucket_for(&axum::http::Method::GET, "/oauth2/authorize")
+                .map(|(bucket, _)| bucket),
+            Some("sso_oidc_authorize")
+        );
+        assert_eq!(
+            portal_bucket_for(&axum::http::Method::POST, "/oauth2/token")
+                .map(|(bucket, _)| bucket),
+            Some("sso_oidc_exchange")
+        );
+        assert!(portal_bucket_for(&axum::http::Method::GET, "/oauth2/jwks")
+            .is_none());
+    }
+
+    #[test]
+    fn portal_client_ip_trusts_forwarding_headers_only_from_loopback() {
+        let mut loopback =
+            request(axum::http::Method::POST, "/login", "127.0.0.1");
+        loopback.headers_mut().insert(
+            axum::http::HeaderName::from_static("x-real-ip"),
+            "203.0.113.9".parse().unwrap(),
+        );
+        assert_eq!(portal_client_ip(&loopback), Some(ip("203.0.113.9")));
+
+        let mut remote =
+            request(axum::http::Method::POST, "/login", "10.0.0.5");
+        remote.headers_mut().insert(
+            axum::http::HeaderName::from_static("x-real-ip"),
+            "203.0.113.9".parse().unwrap(),
+        );
+        assert_eq!(portal_client_ip(&remote), Some(ip("10.0.0.5")));
+
+        let mut chain =
+            request(axum::http::Method::POST, "/login", "127.0.0.1");
+        chain.headers_mut().insert(
+            axum::http::HeaderName::from_static("x-forwarded-for"),
+            "198.51.100.1, 203.0.113.2".parse().unwrap(),
+        );
+        assert_eq!(portal_client_ip(&chain), Some(ip("203.0.113.2")));
+
+        // A malformed right-most hop must not make us trust an earlier,
+        // client-controlled entry.
+        let mut malformed_tail =
+            request(axum::http::Method::POST, "/login", "127.0.0.1");
+        malformed_tail.headers_mut().insert(
+            axum::http::HeaderName::from_static("x-forwarded-for"),
+            "198.51.100.1, not-an-address".parse().unwrap(),
+        );
+        assert_eq!(portal_client_ip(&malformed_tail), Some(ip("127.0.0.1")));
     }
 
     #[test]

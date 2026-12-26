@@ -26,6 +26,27 @@ pub struct Discovery {
     pub end_session_endpoint: Option<String>,
 }
 
+/// The provider settings needed by the OIDC client, independent of which
+/// table the provider was loaded from (console or site authentication).
+#[derive(Clone, Debug)]
+pub struct OidcClientConfig {
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub allow_insecure_http: bool,
+}
+
+impl From<&console_oidc_provider::Model> for OidcClientConfig {
+    fn from(provider: &console_oidc_provider::Model) -> Self {
+        Self {
+            issuer: provider.issuer.clone(),
+            client_id: provider.client_id.clone(),
+            client_secret: provider.client_secret.clone(),
+            allow_insecure_http: provider.allow_insecure_http,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct OidcError(pub String);
 
@@ -71,7 +92,13 @@ fn endpoint_ok(raw: &str, allow_insecure: bool) -> Result<Url, OidcError> {
 pub async fn discover(
     provider: &console_oidc_provider::Model,
 ) -> Result<Discovery, OidcError> {
-    let issuer = provider.issuer.trim_end_matches('/');
+    discover_config(&OidcClientConfig::from(provider)).await
+}
+
+pub async fn discover_config(
+    config: &OidcClientConfig,
+) -> Result<Discovery, OidcError> {
+    let issuer = config.issuer.trim_end_matches('/');
     let url = format!("{issuer}/.well-known/openid-configuration");
     let response = client()?.get(&url).send().await?;
     if !response.status().is_success() {
@@ -95,17 +122,32 @@ pub async fn discover(
     }
     let _ = endpoint_ok(
         &discovery.authorization_endpoint,
-        provider.allow_insecure_http,
+        config.allow_insecure_http,
     )?;
-    let _ =
-        endpoint_ok(&discovery.token_endpoint, provider.allow_insecure_http)?;
-    let _ = endpoint_ok(&discovery.jwks_uri, provider.allow_insecure_http)?;
+    let _ = endpoint_ok(&discovery.token_endpoint, config.allow_insecure_http)?;
+    let _ = endpoint_ok(&discovery.jwks_uri, config.allow_insecure_http)?;
     Ok(discovery)
 }
-
 /// Exchanges an authorization code for tokens.
 pub async fn exchange_code(
     provider: &console_oidc_provider::Model,
+    discovery: &Discovery,
+    code: &str,
+    redirect_uri: &str,
+    code_verifier: &str,
+) -> Result<Value, OidcError> {
+    exchange_code_config(
+        &OidcClientConfig::from(provider),
+        discovery,
+        code,
+        redirect_uri,
+        code_verifier,
+    )
+    .await
+}
+
+pub async fn exchange_code_config(
+    config: &OidcClientConfig,
     discovery: &Discovery,
     code: &str,
     redirect_uri: &str,
@@ -116,10 +158,10 @@ pub async fn exchange_code(
         ("code", code),
         ("redirect_uri", redirect_uri),
         ("code_verifier", code_verifier),
-        ("client_id", provider.client_id.as_str()),
+        ("client_id", config.client_id.as_str()),
     ];
     let http = client()?;
-    let response = if provider.client_secret.is_empty() {
+    let response = if config.client_secret.is_empty() {
         http.post(&discovery.token_endpoint)
             .form(&form)
             .send()
@@ -130,7 +172,7 @@ pub async fn exchange_code(
         // failed Basic attempt is retried once with client_secret in the body.
         let basic = http
             .post(&discovery.token_endpoint)
-            .basic_auth(&provider.client_id, Some(&provider.client_secret))
+            .basic_auth(&config.client_id, Some(&config.client_secret))
             .form(&form)
             .send()
             .await?;
@@ -138,7 +180,7 @@ pub async fn exchange_code(
             basic
         } else {
             let mut form = form.clone();
-            form.push(("client_secret", provider.client_secret.as_str()));
+            form.push(("client_secret", config.client_secret.as_str()));
             http.post(&discovery.token_endpoint)
                 .form(&form)
                 .send()
@@ -158,12 +200,15 @@ pub async fn exchange_code(
     serde_json::from_slice(&bytes)
         .map_err(|err| OidcError(format!("invalid token response: {err}")))
 }
-
 /// Fetches the provider JWKS.
 pub async fn jwks(
     _provider: &console_oidc_provider::Model,
     discovery: &Discovery,
 ) -> Result<JwkSet, OidcError> {
+    fetch_jwks(discovery).await
+}
+
+pub async fn fetch_jwks(discovery: &Discovery) -> Result<JwkSet, OidcError> {
     let response = client()?.get(&discovery.jwks_uri).send().await?;
     if !response.status().is_success() {
         return Err(OidcError(format!(
@@ -178,7 +223,6 @@ pub async fn jwks(
     serde_json::from_slice(&bytes)
         .map_err(|err| OidcError(format!("invalid JWKS: {err}")))
 }
-
 fn allowed_algorithm(alg: Algorithm) -> bool {
     matches!(alg, Algorithm::RS256 | Algorithm::ES256 | Algorithm::PS256)
 }
@@ -186,6 +230,20 @@ fn allowed_algorithm(alg: Algorithm) -> bool {
 /// Validates the ID token and returns its claims.
 pub fn validate_id_token(
     provider: &console_oidc_provider::Model,
+    jwks: &JwkSet,
+    id_token: &str,
+    nonce: &str,
+) -> Result<Value, OidcError> {
+    validate_id_token_config(
+        &OidcClientConfig::from(provider),
+        jwks,
+        id_token,
+        nonce,
+    )
+}
+
+pub fn validate_id_token_config(
+    config: &OidcClientConfig,
     jwks: &JwkSet,
     id_token: &str,
     nonce: &str,
@@ -206,27 +264,40 @@ pub fn validate_id_token(
     };
     let mut validation = Validation::new(header.alg);
     validation.leeway = 60;
-    validation.set_issuer(&[provider.issuer.trim_end_matches('/')]);
-    validation.set_audience(&[provider.client_id.as_str()]);
+    validation.set_issuer(&[config.issuer.trim_end_matches('/')]);
+    validation.set_audience(&[config.client_id.as_str()]);
     validation.validate_nbf = true;
+    validation.set_required_spec_claims(&["exp", "iss", "aud", "iat"]);
     let token = decode::<Value>(id_token, &key, &validation)?;
     let claims = token.claims;
     let claim_nonce = claims.get("nonce").and_then(Value::as_str);
     if claim_nonce != Some(nonce) {
         return Err(OidcError("ID token nonce does not match".into()));
     }
-    // With multiple audiences the authorized party must name this client.
+    let iat = claims
+        .get("iat")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| OidcError("ID token has no valid iat".into()))?;
+    let now = chrono::Utc::now().timestamp();
+    let leeway = i64::try_from(validation.leeway).unwrap_or(60);
+    if iat > now + leeway {
+        return Err(OidcError("ID token iat is in the future".into()));
+    }
+    let azp = claims.get("azp");
+    if let Some(azp) = azp {
+        if azp.as_str() != Some(config.client_id.as_str()) {
+            return Err(OidcError("ID token azp does not match".into()));
+        }
+    }
+    // With multiple audiences the authorized party must be present and name
+    // this client.
     if let Some(aud) = claims.get("aud").and_then(Value::as_array) {
-        if aud.len() > 1 {
-            let azp = claims.get("azp").and_then(Value::as_str);
-            if azp != Some(provider.client_id.as_str()) {
-                return Err(OidcError("ID token azp does not match".into()));
-            }
+        if aud.len() > 1 && azp.is_none() {
+            return Err(OidcError("ID token azp is required".into()));
         }
     }
     Ok(claims)
 }
-
 /// Extracts a string claim.
 pub fn claim_str<'a>(claims: &'a Value, name: &str) -> Option<&'a str> {
     claims.get(name).and_then(Value::as_str)
@@ -317,11 +388,15 @@ mod token_tests {
         .unwrap()
     }
 
-    fn token(nonce: &str, audience: &str) -> String {
+    fn token_with(
+        nonce: &str,
+        audience: serde_json::Value,
+        mutate: impl FnOnce(&mut Value),
+    ) -> String {
         let mut header = Header::new(Algorithm::RS256);
         header.kid = Some("test-key".into());
         let now = chrono::Utc::now().timestamp();
-        let claims = json!({
+        let mut claims = json!({
             "iss": "https://issuer.test",
             "aud": audience,
             "sub": "subject-1",
@@ -331,12 +406,17 @@ mod token_tests {
             "iat": now,
             "exp": now + 300
         });
+        mutate(&mut claims);
         encode(
             &header,
             &claims,
             &EncodingKey::from_rsa_pem(TEST_KEY.as_bytes()).unwrap(),
         )
         .unwrap()
+    }
+
+    fn token(nonce: &str, audience: &str) -> String {
+        token_with(nonce, json!(audience), |_| {})
     }
 
     #[test]
@@ -368,5 +448,69 @@ mod token_tests {
             "nonce-1"
         )
         .is_err());
+    }
+
+    #[test]
+    fn iat_is_required_and_not_in_the_future() {
+        let provider = provider();
+        let missing =
+            token_with("nonce-1", json!("console-client"), |claims| {
+                claims.as_object_mut().unwrap().remove("iat");
+            });
+        assert!(
+            validate_id_token(&provider, &jwks(), &missing, "nonce-1").is_err()
+        );
+        let future = token_with("nonce-1", json!("console-client"), |claims| {
+            claims["iat"] = json!(chrono::Utc::now().timestamp() + 3600);
+        });
+        assert!(
+            validate_id_token(&provider, &jwks(), &future, "nonce-1").is_err()
+        );
+    }
+
+    #[test]
+    fn azp_is_checked_when_present_and_required_for_multiple_audiences() {
+        let provider = provider();
+        let wrong_azp =
+            token_with("nonce-1", json!("console-client"), |claims| {
+                claims["azp"] = json!("other-client");
+            });
+        assert!(validate_id_token(&provider, &jwks(), &wrong_azp, "nonce-1")
+            .is_err());
+        let correct_azp =
+            token_with("nonce-1", json!("console-client"), |claims| {
+                claims["azp"] = json!("console-client");
+            });
+        assert!(
+            validate_id_token(&provider, &jwks(), &correct_azp, "nonce-1")
+                .is_ok()
+        );
+
+        let multiple_without_azp = token_with(
+            "nonce-1",
+            json!(["console-client", "other-client"]),
+            |_| {},
+        );
+        assert!(validate_id_token(
+            &provider,
+            &jwks(),
+            &multiple_without_azp,
+            "nonce-1"
+        )
+        .is_err());
+        let multiple_with_azp = token_with(
+            "nonce-1",
+            json!(["console-client", "other-client"]),
+            |claims| {
+                claims["azp"] = json!("console-client");
+            },
+        );
+        assert!(validate_id_token(
+            &provider,
+            &jwks(),
+            &multiple_with_azp,
+            "nonce-1"
+        )
+        .is_ok());
     }
 }
