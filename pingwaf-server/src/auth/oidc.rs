@@ -452,26 +452,19 @@ mod token_tests {
     #[test]
     fn iat_is_required_and_not_in_the_future() {
         let provider = provider();
-        let missing = token_with("nonce-1", json!("console-client"), |claims| {
-            claims.as_object_mut().unwrap().remove("iat");
-        });
-        assert!(validate_id_token(
-            &provider,
-            &jwks(),
-            &missing,
-            "nonce-1"
-        )
-        .is_err());
+        let missing =
+            token_with("nonce-1", json!("console-client"), |claims| {
+                claims.as_object_mut().unwrap().remove("iat");
+            });
+        assert!(
+            validate_id_token(&provider, &jwks(), &missing, "nonce-1").is_err()
+        );
         let future = token_with("nonce-1", json!("console-client"), |claims| {
             claims["iat"] = json!(chrono::Utc::now().timestamp() + 3600);
         });
-        assert!(validate_id_token(
-            &provider,
-            &jwks(),
-            &future,
-            "nonce-1"
-        )
-        .is_err());
+        assert!(
+            validate_id_token(&provider, &jwks(), &future, "nonce-1").is_err()
+        );
     }
 
     #[test]
@@ -481,24 +474,16 @@ mod token_tests {
             token_with("nonce-1", json!("console-client"), |claims| {
                 claims["azp"] = json!("other-client");
             });
-        assert!(validate_id_token(
-            &provider,
-            &jwks(),
-            &wrong_azp,
-            "nonce-1"
-        )
-        .is_err());
+        assert!(validate_id_token(&provider, &jwks(), &wrong_azp, "nonce-1")
+            .is_err());
         let correct_azp =
             token_with("nonce-1", json!("console-client"), |claims| {
                 claims["azp"] = json!("console-client");
             });
-        assert!(validate_id_token(
-            &provider,
-            &jwks(),
-            &correct_azp,
-            "nonce-1"
-        )
-        .is_ok());
+        assert!(
+            validate_id_token(&provider, &jwks(), &correct_azp, "nonce-1")
+                .is_ok()
+        );
 
         let multiple_without_azp = token_with(
             "nonce-1",

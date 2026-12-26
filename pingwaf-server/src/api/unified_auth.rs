@@ -492,15 +492,14 @@ async fn update_settings(
     // keeping sessions from a disabled login mode) is impossible.
     let mut started_portal = false;
     if settings.enabled {
-        started_portal = state
-            .unified_auth
-            .ensure_started(&state)
-            .await
-            .map_err(|message| {
-                ApiError::Internal(format!(
-                    "could not start unified auth portal: {message}"
-                ))
-            })?;
+        started_portal =
+            state.unified_auth.ensure_started(&state).await.map_err(
+                |message| {
+                    ApiError::Internal(format!(
+                        "could not start unified auth portal: {message}"
+                    ))
+                },
+            )?;
     }
     let txn = match state.db.begin().await {
         Ok(txn) => txn,
@@ -514,8 +513,7 @@ async fn update_settings(
     let tx_result = async {
         save_settings(&txn, &settings).await?;
         upsert_builtin_provider(&txn, &settings).await?;
-        revoke_disallowed_sessions(&txn, &previous_settings, &settings)
-            .await?;
+        revoke_disallowed_sessions(&txn, &previous_settings, &settings).await?;
         Ok::<(), ApiError>(())
     }
     .await;
@@ -577,9 +575,7 @@ fn view_of(settings: &PortalSettings) -> UnifiedAuthView {
 
 /// Validates an external IdP issuer used by the portal: absolute http(s), no
 /// credentials, no query/fragment, and HTTPS unless the host is loopback.
-pub(crate) fn validate_external_idp_issuer(
-    raw: &str,
-) -> Result<(), ApiError> {
+pub(crate) fn validate_external_idp_issuer(raw: &str) -> Result<(), ApiError> {
     let issuer = raw.trim();
     let url = url::Url::parse(issuer).map_err(|_| {
         ApiError::BadRequest(
@@ -604,11 +600,7 @@ pub(crate) fn validate_external_idp_issuer(
                 .to_string(),
         ));
     }
-    if url.scheme() == "http"
-        && !url
-            .host_str()
-            .is_some_and(is_loopback_host)
-    {
+    if url.scheme() == "http" && !url.host_str().is_some_and(is_loopback_host) {
         return Err(ApiError::BadRequest(
             "the selected OIDC provider issuer must use HTTPS (HTTP is only allowed for localhost)"
                 .to_string(),
@@ -1054,10 +1046,7 @@ async fn revoke_disallowed_sessions<C: ConnectionTrait>(
     }
     if !allow_oidc || issuer_changed || provider_changed {
         visitor_auth_state::Entity::delete_many()
-            .filter(
-                visitor_auth_state::Column::Kind
-                    .eq(STATE_KIND_OIDC_STATE),
-            )
+            .filter(visitor_auth_state::Column::Kind.eq(STATE_KIND_OIDC_STATE))
             .exec(db)
             .await?;
     }
@@ -1219,8 +1208,8 @@ fn portal_csrf_token(
     settings: &PortalSettings,
 ) -> Result<(String, bool), Response> {
     let name = csrf_cookie_name(settings);
-    if let Some(value) =
-        cookie_value(headers, &name).filter(|value| valid_csrf_cookie_value(value))
+    if let Some(value) = cookie_value(headers, &name)
+        .filter(|value| valid_csrf_cookie_value(value))
     {
         return Ok((value, false));
     }
@@ -2421,10 +2410,14 @@ async fn authorize(
             .await
         {
             Ok(Some(provider)) if provider.enabled => provider,
-            _ => return text_response(StatusCode::UNAUTHORIZED, "Session expired"),
+            _ => {
+                return text_response(
+                    StatusCode::UNAUTHORIZED,
+                    "Session expired",
+                )
+            },
         };
-        let current_issuer =
-            provider.issuer.trim_end_matches('/').to_string();
+        let current_issuer = provider.issuer.trim_end_matches('/').to_string();
         if session.provider_id != Some(provider.id)
             || session.provider_issuer.as_deref()
                 != Some(current_issuer.as_str())
@@ -2816,9 +2809,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             header::COOKIE,
-            HeaderValue::from_static(
-                "__Host-pingwaf_sso_csrf=csrf_ABC-123",
-            ),
+            HeaderValue::from_static("__Host-pingwaf_sso_csrf=csrf_ABC-123"),
         );
         assert!(portal_csrf_ok(&headers, &settings, "csrf_ABC-123"));
         assert!(!portal_csrf_ok(&headers, &settings, "wrong"));
@@ -2837,11 +2828,7 @@ mod tests {
             ),
         );
         assert!(!portal_csrf_ok(&duplicated, &settings, "attacker"));
-        assert!(cookie_value(
-            &duplicated,
-            "__Host-pingwaf_sso_csrf"
-        )
-        .is_none());
+        assert!(cookie_value(&duplicated, "__Host-pingwaf_sso_csrf").is_none());
     }
 
     #[test]
@@ -2858,12 +2845,8 @@ mod tests {
         let csrf = csrf_cookie(&https, "token", 60);
         assert!(csrf.starts_with("__Host-pingwaf_sso_csrf=token;"));
         assert!(csrf.contains("; Secure"));
-        let state_name =
-            external_state_cookie_name("abc12345-wxyz", &https);
-        assert_eq!(
-            state_name,
-            "__Host-pingwaf_sso_oidc_state_abc12345"
-        );
+        let state_name = external_state_cookie_name("abc12345-wxyz", &https);
+        assert_eq!(state_name, "__Host-pingwaf_sso_oidc_state_abc12345");
         let state = external_state_cookie(&https, &state_name, "v", 60);
         assert!(state.contains("Path=/;"));
         assert!(state.contains("; Secure"));
@@ -2884,9 +2867,7 @@ mod tests {
         )
         .is_ok());
         assert!(validate_external_idp_issuer("http://127.0.0.1:18082").is_ok());
-        assert!(
-            validate_external_idp_issuer("http://idp.example.com").is_err()
-        );
+        assert!(validate_external_idp_issuer("http://idp.example.com").is_err());
         assert!(validate_external_idp_issuer(
             "https://user:pass@idp.example.com"
         )

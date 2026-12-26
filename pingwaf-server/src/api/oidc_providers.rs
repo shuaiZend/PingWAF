@@ -316,12 +316,11 @@ async fn update(
         Some(submitted) => normalize_scopes(submitted)?,
         None => crate::api::site_oidc::decode_scopes(&row.scopes)?,
     };
-    if crate::api::unified_auth::provider_is_referenced(&state.db, id).await?
-    {
+    if crate::api::unified_auth::provider_is_referenced(&state.db, id).await? {
         crate::api::unified_auth::validate_external_idp_issuer(&issuer)?;
     }
-    let issuer_changed = issuer.trim_end_matches('/')
-        != row.issuer.trim_end_matches('/');
+    let issuer_changed =
+        issuer.trim_end_matches('/') != row.issuer.trim_end_matches('/');
 
     let mut active: oidc_provider::ActiveModel = row.into();
     active.name = Set(name);
@@ -339,8 +338,7 @@ async fn update(
 
     if issuer_changed {
         crate::api::unified_auth::revoke_provider_sessions(
-            &state.db,
-            updated.id,
+            &state.db, updated.id,
         )
         .await?;
     }
