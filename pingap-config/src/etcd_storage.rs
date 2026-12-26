@@ -70,13 +70,20 @@ struct EtcdStorageParams {
     enable_history: bool,
 }
 
-impl TryFrom<&str> for EtcdStorageParams {
-    type Error = Error;
-    fn try_from(value: &str) -> Result<Self> {
+impl std::str::FromStr for EtcdStorageParams {
+    type Err = Error;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         let params = serde_qs::from_str(value).map_err(|e| Error::Invalid {
             message: e.to_string(),
         })?;
         Ok(params)
+    }
+}
+
+impl TryFrom<&str> for EtcdStorageParams {
+    type Error = Error;
+    fn try_from(value: &str) -> Result<Self> {
+        value.parse()
     }
 }
 
