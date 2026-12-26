@@ -2331,6 +2331,7 @@
       "oidcProviderEnabled": "Available to sites",
       "oidcProviderEnabledHint": "A disabled provider cannot be chosen, and sites already using it stop enforcing the gate.",
       "oidcProviderDisabled": "Disabled",
+      "oidcProviderManaged": "Managed by unified auth",
       "oidcProviderSiteCount": "{{count}} site(s)",
       "oidcProvidersEmpty": "No identity providers yet",
       "oidcProvidersEmptyHint": "Add one to let a site put its pages behind a provider.",

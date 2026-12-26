@@ -2331,6 +2331,7 @@
       "oidcProviderEnabled": "可供站点使用",
       "oidcProviderEnabledHint": "禁用的身份源无法被选择，已使用它的站点也会停止认证。",
       "oidcProviderDisabled": "已禁用",
+      "oidcProviderManaged": "由统一认证托管",
       "oidcProviderSiteCount": "{{count}} 个站点",
       "oidcProvidersEmpty": "暂无身份源",
       "oidcProvidersEmptyHint": "添加一个，即可让站点把页面置于该身份源之后。",

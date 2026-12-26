@@ -242,6 +242,7 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
         cache_status: cache_status.clone(),
         control_tls: control_tls.clone(),
         protection: Arc::new(api::self_protection::SelfProtection::new()),
+        unified_auth: api::unified_auth::PortalRuntime::default(),
     };
 
     // All-in-one: the embedded data plane issues ACME certificates into its
@@ -327,36 +328,29 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
         );
     }
 
-    // ── 6g. Unified auth portal (loopback only) ─────────────────────────────
+    // ── 6g. Unified auth portal (loopback only, started on demand) ──────────
     // The portal is exposed publicly as a normal site whose upstream points
     // at this loopback address; it must never be bound to a public interface
-    // directly.
-    let portal_addr = api::unified_auth::portal_upstream();
-    let portal_socket: SocketAddr = portal_addr.parse().map_err(|err| {
-        anyhow::anyhow!(
-            "invalid unified auth portal address '{portal_addr}': {err}"
-        )
-    })?;
-    if !portal_socket.ip().is_loopback() {
-        return Err(anyhow::anyhow!(
-            "unified auth portal address must be loopback, got {portal_socket}"
-        ));
+    // directly. Deployments that have not enabled unified auth do not reserve
+    // the port at all.
+    match api::unified_auth::enabled_in_db(&db).await {
+        Ok(true) => {
+            if let Err(message) =
+                state.unified_auth.ensure_started(&state).await
+            {
+                tracing::error!(
+                    %message,
+                    "unified auth is enabled but its portal could not start; \
+                     fix the listener and save the settings again"
+                );
+            }
+        },
+        Ok(false) => {},
+        Err(err) => tracing::warn!(
+            error = %err,
+            "could not read unified auth settings; portal not started"
+        ),
     }
-    let portal_listener =
-        TcpListener::bind(portal_socket).await.map_err(|err| {
-            anyhow::anyhow!(
-                "failed to bind unified auth portal {portal_socket}: {err}"
-            )
-        })?;
-    let router = api::unified_auth::portal_router().with_state(state.clone());
-    let portal_service =
-        router.into_make_service_with_connect_info::<SocketAddr>();
-    tokio::spawn(async move {
-        if let Err(err) = axum::serve(portal_listener, portal_service).await {
-            tracing::error!(error = %err, "unified auth portal error");
-        }
-    });
-    tracing::info!(%portal_socket, "unified auth portal listening (loopback)");
 
     // ── 7. HTTP (Axum) ───────────────────────────────────────────────────────
     let http_listener = TcpListener::bind(http_addr).await.map_err(|err| {

@@ -8,8 +8,9 @@
 //! needs a single callback URL (`<portal>/login/oidc/callback`).
 
 use std::collections::{BTreeMap, HashSet};
-use std::net::IpAddr;
-use std::sync::LazyLock;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration as StdDuration;
 
 use axum::extract::{Form, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -57,6 +58,8 @@ pub const BUILTIN_PROVIDER_NAME: &str = "PingWAF Unified Auth";
 pub const PORTAL_CLIENT_ID: &str = "managed-per-site";
 pub const SESSION_COOKIE: &str = "pingwaf_sso_session";
 const EXTERNAL_STATE_COOKIE: &str = "pingwaf_sso_oidc_state";
+const CSRF_COOKIE: &str = "pingwaf_sso_csrf";
+const CSRF_MAX_AGE_SECONDS: i64 = 12 * 3600;
 const SESSION_TTL_SECONDS: i64 = 12 * 3600;
 const OIDC_STATE_TTL_SECONDS: i64 = 600;
 const OIDC_CODE_TTL_SECONDS: i64 = 120;
@@ -213,8 +216,12 @@ pub struct UpdateUnifiedAuthRequest {
     pub domain: Option<String>,
     #[serde(default)]
     pub auth_mode: Option<String>,
-    #[serde(default)]
-    pub provider_id: Option<Uuid>,
+    /// `null` clears the selection; omitting the field keeps the stored one.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::site_oidc::double_option"
+    )]
+    pub provider_id: Option<Option<Uuid>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -253,8 +260,96 @@ pub fn routes() -> Router<AppState> {
 pub fn portal_upstream() -> String {
     std::env::var("PINGWAF_UNIFIED_AUTH_ADDR")
         .ok()
-        .filter(|value| !value.trim().is_empty())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
         .unwrap_or_else(|| DEFAULT_PORTAL_ADDR.to_string())
+}
+
+fn parse_portal_socket(raw: &str) -> Result<SocketAddr, String> {
+    let socket: SocketAddr = raw
+        .parse()
+        .map_err(|err| format!("invalid unified auth portal address '{raw}': {err}"))?;
+    if !socket.ip().is_loopback() {
+        return Err(format!(
+            "unified auth portal address must be loopback, got {socket}"
+        ));
+    }
+    Ok(socket)
+}
+
+struct RunningPortal {
+    addr: SocketAddr,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// Owns the loopback portal listener. It is started only while unified auth is
+/// enabled and stopped when an administrator disables it, so deployments that
+/// do not use the portal never reserve its port.
+#[derive(Clone, Default)]
+pub struct PortalRuntime {
+    inner: Arc<tokio::sync::Mutex<Option<RunningPortal>>>,
+}
+
+impl PortalRuntime {
+    /// Starts the listener if it is not already running. Returns `true` when
+    /// this call bound a new listener.
+    pub async fn ensure_started(
+        &self,
+        state: &AppState,
+    ) -> Result<bool, String> {
+        let mut guard = self.inner.lock().await;
+        if let Some(running) = guard.as_ref() {
+            if !running.task.is_finished() {
+                return Ok(false);
+            }
+            guard.take();
+        }
+        let addr = parse_portal_socket(&portal_upstream())?;
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|err| format!("failed to bind {addr}: {err}"))?;
+        let router =
+            portal_router().with_state(state.clone());
+        let service =
+            router.into_make_service_with_connect_info::<crate::tls::ConnInfo>();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let result = axum::serve(listener, service)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+            if let Err(err) = result {
+                tracing::error!(error = %err, "unified auth portal error");
+            }
+        });
+        tracing::info!(%addr, "unified auth portal listening (loopback)");
+        *guard = Some(RunningPortal {
+            addr,
+            shutdown: Some(shutdown_tx),
+            task,
+        });
+        Ok(true)
+    }
+
+    /// Stops the listener and releases its port, if it is running.
+    pub async fn stop(&self) {
+        let mut guard = self.inner.lock().await;
+        let Some(mut running) = guard.take() else {
+            return;
+        };
+        if let Some(shutdown) = running.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if tokio::time::timeout(StdDuration::from_secs(5), &mut running.task)
+            .await
+            .is_err()
+        {
+            running.task.abort();
+        }
+        tracing::info!(addr = %running.addr, "unified auth portal stopped");
+    }
 }
 
 /// Router served on the internal loopback portal listener.
@@ -262,7 +357,7 @@ pub fn portal_router() -> Router<AppState> {
     Router::new()
         .route("/", get(root_page))
         .route("/login", get(login_page).post(login_post))
-        .route("/logout", get(logout))
+        .route("/logout", post(logout))
         .route("/login/oidc/start", get(external_oidc_start))
         .route("/login/oidc/callback", get(external_oidc_callback))
         .route("/.well-known/openid-configuration", get(discovery))
@@ -288,6 +383,7 @@ async fn update_settings(
     Json(payload): Json<UpdateUnifiedAuthRequest>,
 ) -> Result<Json<UnifiedAuthView>, ApiError> {
     let mut settings = load_settings_or_default(&state).await?;
+    let was_enabled = settings.enabled;
 
     if let Some(domain) = payload.domain {
         let normalized = normalize_public_url(&domain)?;
@@ -308,7 +404,7 @@ async fn update_settings(
         settings.auth_mode = mode;
     }
     if let Some(provider_id) = payload.provider_id {
-        settings.provider_id = Some(provider_id);
+        settings.provider_id = provider_id;
     }
 
     if settings.enabled {
@@ -319,12 +415,6 @@ async fn update_settings(
         }
         if settings.auth_mode.is_empty() {
             settings.auth_mode = "both".to_string();
-        }
-        if settings.allows_local()
-            && settings.auth_mode == "local"
-            && settings.provider_id.is_some()
-        {
-            // Keep the stored provider, but only require it when OIDC is on.
         }
         if settings.allows_oidc() {
             let provider_id = settings.provider_id.ok_or_else(|| {
@@ -379,8 +469,38 @@ async fn update_settings(
     }
 
     ensure_portal_material(&mut settings)?;
-    save_settings(&state, &settings).await?;
+    if was_enabled && !settings.enabled {
+        let sites = referencing_sites(&state, *BUILTIN_PROVIDER_ID).await?;
+        if !sites.is_empty() {
+            return Err(ApiError::Conflict(format!(
+                "{} site(s) still use the unified auth provider; switch or disable their OIDC gate first",
+                sites.len()
+            )));
+        }
+    }
+    ensure_builtin_provider_name_available(&state).await?;
+    let mut started_portal = false;
+    if settings.enabled {
+        started_portal = state
+            .unified_auth
+            .ensure_started(&state)
+            .await
+            .map_err(|message| {
+                ApiError::Internal(format!(
+                    "could not start unified auth portal: {message}"
+                ))
+            })?;
+    }
+    if let Err(err) = save_settings(&state, &settings).await {
+        if started_portal {
+            state.unified_auth.stop().await;
+        }
+        return Err(err);
+    }
     upsert_builtin_provider(&state, &settings).await?;
+    if !settings.enabled {
+        state.unified_auth.stop().await;
+    }
 
     for site_id in referencing_sites(&state, *BUILTIN_PROVIDER_ID).await? {
         crate::grpc::notify_config_changed(&state, site_id, Some(&admin.email))
@@ -392,15 +512,20 @@ async fn update_settings(
 
 fn view_of(settings: &PortalSettings) -> UnifiedAuthView {
     let issuer = settings.issuer();
+    let auth_mode = if settings.auth_mode.is_empty() {
+        "both".to_string()
+    } else {
+        settings.auth_mode.clone()
+    };
+    let local_login_enabled =
+        matches!(auth_mode.as_str(), "local" | "both");
+    let oidc_login_enabled =
+        matches!(auth_mode.as_str(), "oidc" | "both");
     UnifiedAuthView {
         enabled: settings.enabled,
         domain: settings.public_url.clone(),
         public_url: settings.public_url.clone(),
-        auth_mode: if settings.auth_mode.is_empty() {
-            "both".to_string()
-        } else {
-            settings.auth_mode.clone()
-        },
+        auth_mode,
         provider_id: settings.provider_id,
         builtin_provider_id: *BUILTIN_PROVIDER_ID,
         callback_url: if issuer.is_empty() {
@@ -408,8 +533,8 @@ fn view_of(settings: &PortalSettings) -> UnifiedAuthView {
         } else {
             format!("{issuer}/login/oidc/callback")
         },
-        local_login_enabled: settings.allows_local(),
-        oidc_login_enabled: settings.allows_oidc(),
+        local_login_enabled,
+        oidc_login_enabled,
         internal_upstream: format!("http://{}", portal_upstream()),
     }
 }
@@ -418,6 +543,11 @@ fn normalize_public_url(raw: &str) -> Result<String, ApiError> {
     let value = raw.trim();
     if value.is_empty() {
         return Ok(String::new());
+    }
+    if value.len() > 255 {
+        return Err(ApiError::BadRequest(
+            "domain must be at most 255 characters".to_string(),
+        ));
     }
     let candidate =
         if value.starts_with("http://") || value.starts_with("https://") {
@@ -466,11 +596,68 @@ fn normalize_public_url(raw: &str) -> Result<String, ApiError> {
 }
 
 fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
     host.eq_ignore_ascii_case("localhost")
         || host
             .parse::<IpAddr>()
             .map(|ip| ip.is_loopback())
             .unwrap_or(false)
+}
+
+fn host_matches_site_domain(pattern: &str, host: &str) -> bool {
+    let pattern = pattern
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if let Some(base) = pattern.strip_prefix("*.") {
+        if base.is_empty() {
+            return false;
+        }
+        let suffix = format!(".{base}");
+        return host.len() > suffix.len() && host.ends_with(&suffix);
+    }
+    host == pattern
+}
+
+fn site_matches_host(row: &site::Model, host: &str) -> bool {
+    host_matches_site_domain(&row.domain, host)
+        || row
+            .alternate_domains
+            .iter()
+            .any(|pattern| host_matches_site_domain(pattern, host))
+}
+
+fn redirect_uri_transport_ok(url: &url::Url) -> bool {
+    match url.scheme() {
+        "https" => url.host_str().is_some(),
+        "http" => url
+            .host_str()
+            .is_some_and(is_loopback_host),
+        _ => false,
+    }
+}
+
+fn validate_portal_idp_endpoints(
+    discovery: &oidc::Discovery,
+) -> Result<(), String> {
+    for (name, raw) in [
+        ("authorization_endpoint", &discovery.authorization_endpoint),
+        ("token_endpoint", &discovery.token_endpoint),
+        ("jwks_uri", &discovery.jwks_uri),
+    ] {
+        let parsed = url::Url::parse(raw)
+            .map_err(|_| format!("OIDC {name} is not a valid URL"))?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(format!("OIDC {name} must not include credentials"));
+        }
+        if !redirect_uri_transport_ok(&parsed) {
+            return Err(format!(
+                "OIDC {name} must use HTTPS (HTTP is only allowed for loopback)"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn is_loopback_http_url(raw: &str) -> bool {
@@ -509,6 +696,11 @@ pub(crate) fn site_client_secret(master_secret: &str, site_id: Uuid) -> String {
     URL_SAFE_NO_PAD.encode(tag.as_ref())
 }
 
+/// An unreachable issuer used only to keep a built-in-provider site gated
+/// when the portal is disabled or its settings cannot be read. Failing closed
+/// is deliberate: disabling the portal must never turn protected sites public.
+const FAIL_CLOSED_PORTAL_ISSUER: &str = "http://127.0.0.1:1";
+
 /// Replaces the built-in provider row values with per-site credentials when
 /// generating a site's rule bundle. The master secret never leaves the control
 /// plane through the provider row.
@@ -520,28 +712,49 @@ pub(crate) async fn configure_builtin_provider(
     if provider.id != *BUILTIN_PROVIDER_ID {
         return;
     }
+    provider.client_id = site_client_id(site_id);
+    provider.scopes = json!(["openid", "profile", "email"]);
     let settings = match load_settings_by_db(db).await {
         Ok(settings) => settings,
         Err(err) => {
-            tracing::warn!(
+            // Keep the gate closed instead of falling back to public access.
+            tracing::error!(
                 site_id = %site_id,
                 error = %err,
-                "unified auth settings are unreadable; disabling site OIDC"
+                "unified auth settings are unreadable; keeping site OIDC fail-closed"
             );
-            provider.enabled = false;
+            provider.enabled = true;
+            provider.client_secret.clear();
+            if provider.issuer.trim().is_empty() {
+                provider.issuer = FAIL_CLOSED_PORTAL_ISSUER.to_string();
+            }
             return;
         },
     };
-    if !settings.enabled || settings.public_url.is_empty() {
-        provider.enabled = false;
+    if !settings.enabled || settings.public_url.trim().is_empty() {
+        tracing::warn!(
+            site_id = %site_id,
+            "unified auth is disabled; keeping site OIDC fail-closed"
+        );
+        provider.enabled = true;
+        let issuer = settings.issuer();
+        if !issuer.is_empty() {
+            provider.issuer = issuer;
+        } else if provider.issuer.trim().is_empty() {
+            provider.issuer = FAIL_CLOSED_PORTAL_ISSUER.to_string();
+        }
+        if settings.client_secret.is_empty() {
+            provider.client_secret.clear();
+        } else {
+            provider.client_secret =
+                site_client_secret(&settings.client_secret, site_id);
+        }
         return;
     }
     provider.enabled = true;
     provider.issuer = settings.issuer();
-    provider.client_id = site_client_id(site_id);
     provider.client_secret =
         site_client_secret(&settings.client_secret, site_id);
-    provider.scopes = json!(["openid", "profile", "email"]);
 }
 
 fn ensure_portal_material(
@@ -582,6 +795,27 @@ fn ensure_portal_material(
     Ok(())
 }
 
+async fn ensure_builtin_provider_name_available(
+    state: &AppState,
+) -> Result<(), ApiError> {
+    let rows = oidc_provider::Entity::find().all(&state.db).await?;
+    for row in rows {
+        if row.id != *BUILTIN_PROVIDER_ID
+            && row.name.eq_ignore_ascii_case(BUILTIN_PROVIDER_NAME)
+        {
+            return Err(ApiError::BadRequest(format!(
+                "a provider named '{BUILTIN_PROVIDER_NAME}' already exists; rename it before enabling unified auth"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Reserves the built-in provider's display name for the generated row.
+pub(crate) fn is_reserved_builtin_provider_name(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case(BUILTIN_PROVIDER_NAME)
+}
+
 async fn load_settings_by_db(
     db: &DatabaseConnection,
 ) -> Result<PortalSettings, ApiError> {
@@ -593,6 +827,36 @@ async fn load_settings_by_db(
     };
     serde_json::from_str(&row.value)
         .map_err(|err| ApiError::internal_generic(err))
+}
+
+pub(crate) async fn enabled_in_db(
+    db: &DatabaseConnection,
+) -> Result<bool, ApiError> {
+    let settings = load_settings_by_db(db).await?;
+    Ok(settings.enabled)
+}
+
+/// Whether an external provider is referenced by the portal configuration at
+/// all, so it cannot be deleted out from under the portal.
+pub(crate) async fn provider_is_referenced(
+    db: &DatabaseConnection,
+    provider_id: Uuid,
+) -> Result<bool, ApiError> {
+    let settings = load_settings_by_db(db).await?;
+    Ok(settings.provider_id == Some(provider_id))
+}
+
+/// Whether an external provider is actively used for portal OIDC login, so it
+/// cannot be disabled while sessions depend on it.
+pub(crate) async fn provider_is_active_external_idp(
+    db: &DatabaseConnection,
+    provider_id: Uuid,
+) -> Result<bool, ApiError> {
+    let settings = load_settings_by_db(db).await?;
+    let active = settings.enabled
+        && settings.allows_oidc()
+        && settings.provider_id == Some(provider_id);
+    Ok(active)
 }
 
 async fn load_settings_or_default(
@@ -720,6 +984,11 @@ fn text_response(status: StatusCode, body: &str) -> Response {
     response
 }
 
+fn is_auth_portal_path(value: &str) -> bool {
+    let path = value.split(['?', '#']).next().unwrap_or(value);
+    path == "/login" || path.starts_with("/login/") || path == "/logout"
+}
+
 fn safe_next(raw: Option<&str>) -> String {
     let Some(value) = raw.map(str::trim) else {
         return "/".to_string();
@@ -728,10 +997,103 @@ fn safe_next(raw: Option<&str>) -> String {
         || value.len() > 4096
         || !value.starts_with('/')
         || value.starts_with("//")
+        || value.contains('\\')
+        || value.to_ascii_lowercase().contains("%5c")
+        || value.bytes().any(|byte| byte.is_ascii_control())
+        || is_auth_portal_path(value)
     {
-        "/".to_string()
+        return "/".to_string();
+    }
+    let base = url::Url::parse("https://portal.invalid")
+        .expect("static portal origin must parse");
+    let Ok(parsed) = base.join(value) else {
+        return "/".to_string();
+    };
+    if parsed.origin() != base.origin()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return "/".to_string();
+    }
+    value.to_string()
+}
+
+fn valid_csrf_cookie_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn csrf_cookie(settings: &PortalSettings, value: &str, max_age: i64) -> String {
+    let secure = if settings.secure_cookie() {
+        "; Secure"
     } else {
-        value.to_string()
+        ""
+    };
+    format!(
+        "{CSRF_COOKIE}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"
+    )
+}
+
+fn same_portal_origin(origin: &str, expected_issuer: &str) -> bool {
+    let Ok(origin_url) = url::Url::parse(origin.trim()) else {
+        return false;
+    };
+    let Ok(expected_url) = url::Url::parse(expected_issuer) else {
+        return false;
+    };
+    if !origin_url.username().is_empty()
+        || origin_url.password().is_some()
+        || origin_url.path() != "/"
+        || origin_url.query().is_some()
+        || origin_url.fragment().is_some()
+    {
+        return false;
+    }
+    origin_url.origin() == expected_url.origin()
+}
+
+/// Returns the browser's CSRF double-submit cookie value and the matching
+/// hidden form token. An existing well-formed cookie is reused so multiple
+/// login tabs keep working.
+fn portal_csrf_token(headers: &HeaderMap) -> Result<(String, bool), Response> {
+    if let Some(value) = cookie_value(headers, CSRF_COOKIE)
+        .filter(|value| valid_csrf_cookie_value(value))
+    {
+        return Ok((value, false));
+    }
+    let value = random_token_or_error(32)?;
+    Ok((value, true))
+}
+
+fn portal_origin_ok(headers: &HeaderMap, settings: &PortalSettings) -> bool {
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    same_portal_origin(origin, &settings.issuer())
+}
+
+fn portal_csrf_ok(headers: &HeaderMap, submitted: &str) -> bool {
+    let Some(cookie) = cookie_value(headers, CSRF_COOKIE)
+        .filter(|value| valid_csrf_cookie_value(value))
+    else {
+        return false;
+    };
+    !submitted.is_empty()
+        && constant_time_eq(submitted.as_bytes(), cookie.as_bytes())
+}
+
+fn set_csrf_cookie_on(
+    response: &mut Response,
+    settings: &PortalSettings,
+    token: &str,
+) {
+    let cookie = csrf_cookie(settings, token, CSRF_MAX_AGE_SECONDS);
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        response.headers_mut().append(header::SET_COOKIE, value);
     }
 }
 
@@ -789,7 +1151,16 @@ async fn root_page(
         );
     };
     if let Ok(Some(session)) = load_session(&state, &settings, &headers).await {
-        return render_portal_home(&session);
+        let (csrf_token, new_cookie) =
+            match portal_csrf_token(&headers) {
+                Ok(value) => value,
+                Err(response) => return response,
+            };
+        let mut response = render_portal_home(&session, &csrf_token);
+        if new_cookie {
+            set_csrf_cookie_on(&mut response, &settings, &csrf_token);
+        }
+        return response;
     }
     Redirect::to("/login").into_response()
 }
@@ -809,9 +1180,18 @@ async fn login_page(
     if let Ok(Some(session)) = load_session(&state, &settings, &headers).await {
         return Redirect::to(&next).into_response();
     }
-    render_login_page(&state, &settings, &next, "")
-        .await
-        .into_response()
+    let (csrf_token, set_csrf_cookie) = match portal_csrf_token(&headers) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let mut response =
+        render_login_page(&state, &settings, &next, "", &csrf_token)
+            .await
+            .into_response();
+    if set_csrf_cookie {
+        set_csrf_cookie_on(&mut response, &settings, &csrf_token);
+    }
+    response
 }
 
 #[derive(Debug, Deserialize)]
@@ -822,10 +1202,13 @@ struct PasswordForm {
     password: String,
     #[serde(default)]
     next: String,
+    #[serde(default)]
+    csrf_token: String,
 }
 
 async fn login_post(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Form(form): Form<PasswordForm>,
 ) -> Response {
     let Ok(settings) = load_enabled_settings(&state).await else {
@@ -840,6 +1223,12 @@ async fn login_post(
             "<p>Password login is disabled.</p>".to_string(),
         );
     }
+    if !portal_origin_ok(&headers, &settings) {
+        return text_response(StatusCode::FORBIDDEN, "Invalid request origin");
+    }
+    if !portal_csrf_ok(&headers, &form.csrf_token) {
+        return text_response(StatusCode::FORBIDDEN, "Invalid request");
+    }
     let next = safe_next(Some(&form.next));
     let email = form.email.trim().to_ascii_lowercase();
     if email.is_empty() || form.password.is_empty() {
@@ -848,6 +1237,7 @@ async fn login_post(
             &settings,
             &next,
             "Email and password are required.",
+            &form.csrf_token,
         )
         .await;
         return html_response(StatusCode::BAD_REQUEST, page);
@@ -878,32 +1268,26 @@ async fn login_post(
             &settings,
             &next,
             "Email or password is incorrect.",
+            &form.csrf_token,
         )
         .await;
         return html_response(StatusCode::UNAUTHORIZED, page);
     };
-    if visitor.disabled {
-        let page = render_login_page(
-            &state,
-            &settings,
-            &next,
-            "This account is disabled.",
-        )
-        .await;
-        return html_response(StatusCode::FORBIDDEN, page);
-    }
     let valid = verify_password_offloaded(
         form.password.clone(),
         visitor.password_hash.clone(),
     )
     .await
     .unwrap_or(false);
-    if !valid {
+    // Disabled accounts go through the same hash check and answer exactly like
+    // a wrong password, so the response does not reveal account state.
+    if visitor.disabled || !valid {
         let page = render_login_page(
             &state,
             &settings,
             &next,
             "Email or password is incorrect.",
+            &form.csrf_token,
         )
         .await;
         return html_response(StatusCode::UNAUTHORIZED, page);
@@ -954,6 +1338,7 @@ async fn render_login_page(
     settings: &PortalSettings,
     next: &str,
     error: &str,
+    csrf_token: &str,
 ) -> String {
     let mut provider_name = String::new();
     if settings.allows_oidc() {
@@ -975,11 +1360,13 @@ async fn render_login_page(
         format!(
             r#"<form method="post" action="/login">
   <input type="hidden" name="next" value="{next}">
+  <input type="hidden" name="csrf_token" value="{csrf}">
   <label>Email<input name="email" type="email" autocomplete="username" required></label>
   <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
   <button type="submit">Sign in</button>
 </form>"#,
-            next = html_escape(next)
+            next = html_escape(next),
+            csrf = html_escape(csrf_token)
         )
     } else {
         String::new()
@@ -1009,15 +1396,19 @@ async fn render_login_page(
     )
 }
 
-fn render_portal_home(session: &PortalSession) -> Response {
+fn render_portal_home(
+    session: &PortalSession,
+    csrf_token: &str,
+) -> Response {
     let name = if session.name.is_empty() {
         &session.email
     } else {
         &session.name
     };
     let body = format!(
-        r#"<!doctype html><html><head><meta charset="utf-8"><title>PingWAF Unified Auth</title></head><body style="font-family:system-ui;padding:2rem"><h1>Signed in</h1><p>{}</p><p><a href="/logout">Sign out</a></p></body></html>"#,
-        html_escape(name)
+        r#"<!doctype html><html><head><meta charset="utf-8"><title>PingWAF Unified Auth</title></head><body style="font-family:system-ui;padding:2rem"><h1>Signed in</h1><p>{}</p><form method="post" action="/logout"><input type="hidden" name="csrf_token" value="{}"><button type="submit">Sign out</button></form></body></html>"#,
+        html_escape(name),
+        html_escape(csrf_token)
     );
     html_response(StatusCode::OK, body)
 }
@@ -1037,10 +1428,29 @@ async fn load_external_provider(
         .await?)
 }
 
-async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+#[derive(Debug, Deserialize)]
+struct LogoutForm {
+    #[serde(default)]
+    csrf_token: String,
+}
+
+async fn logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<LogoutForm>,
+) -> Response {
     let settings = load_settings_or_default(&state).await.unwrap_or_default();
+    if !portal_origin_ok(&headers, &settings)
+        || !portal_csrf_ok(&headers, &form.csrf_token)
+    {
+        return text_response(StatusCode::FORBIDDEN, "Invalid request");
+    }
     if let Some(session_id) = cookie_value(&headers, SESSION_COOKIE) {
-        let _ = visitor_auth_state::Entity::delete_by_id(session_id)
+        let _ = visitor_auth_state::Entity::delete_many()
+            .filter(visitor_auth_state::Column::Id.eq(session_id))
+            .filter(
+                visitor_auth_state::Column::Kind.eq(STATE_KIND_SESSION),
+            )
             .exec(&state.db)
             .await;
     }
@@ -1076,7 +1486,7 @@ async fn create_session_cookie(
 
 async fn load_session(
     state: &AppState,
-    _settings: &PortalSettings,
+    settings: &PortalSettings,
     headers: &HeaderMap,
 ) -> Result<Option<PortalSession>, ApiError> {
     let Some(session_id) = cookie_value(headers, SESSION_COOKIE) else {
@@ -1088,7 +1498,10 @@ async fn load_session(
     let Some(row) = row else {
         return Ok(None);
     };
-    if row.kind != STATE_KIND_SESSION || row.expires_at <= Utc::now() {
+    if row.kind != STATE_KIND_SESSION
+        || row.site_id != settings.issuer()
+        || row.expires_at <= Utc::now()
+    {
         return Ok(None);
     }
     let session: PortalSession = serde_json::from_value(row.payload)
@@ -1141,6 +1554,19 @@ async fn external_oidc_start(
             );
         },
     };
+    if let Err(message) = validate_portal_idp_endpoints(&discovery) {
+        tracing::warn!(%message, "unified auth external OIDC endpoints rejected");
+        return text_response(StatusCode::BAD_GATEWAY, &message);
+    }
+    let mut url = match url::Url::parse(&discovery.authorization_endpoint) {
+        Ok(url) => url,
+        Err(_) => {
+            return text_response(
+                StatusCode::BAD_GATEWAY,
+                "Invalid OIDC endpoint",
+            );
+        },
+    };
     let state_value = match random_token_or_error(32) {
         Ok(value) => value,
         Err(response) => return response,
@@ -1178,15 +1604,6 @@ async fn external_oidc_start(
             "Login failed",
         );
     }
-    let mut url = match url::Url::parse(&discovery.authorization_endpoint) {
-        Ok(url) => url,
-        Err(_) => {
-            return text_response(
-                StatusCode::BAD_GATEWAY,
-                "Invalid OIDC endpoint",
-            );
-        },
-    };
     let scopes: Vec<String> = serde_json::from_value(provider.scopes.clone())
         .unwrap_or_else(|_| {
             vec![
@@ -1255,7 +1672,7 @@ async fn external_oidc_callback(
             "Missing login state cookie",
         );
     };
-    if cookie_state != state_value {
+    if !constant_time_eq(cookie_state.as_bytes(), state_value.as_bytes()) {
         return text_response(
             StatusCode::BAD_REQUEST,
             "Login state does not match",
@@ -1273,7 +1690,10 @@ async fn external_oidc_callback(
             )
         },
     };
-    if row.kind != STATE_KIND_OIDC_STATE || row.expires_at <= Utc::now() {
+    if row.kind != STATE_KIND_OIDC_STATE
+        || row.site_id != settings.issuer()
+        || row.expires_at <= Utc::now()
+    {
         return text_response(StatusCode::BAD_REQUEST, "Expired login state");
     }
     let deleted = visitor_auth_state::Entity::delete_by_id(state_value)
@@ -1297,6 +1717,12 @@ async fn external_oidc_callback(
             )
         },
     };
+    if settings.provider_id != Some(stored.provider_id) {
+        return text_response(
+            StatusCode::BAD_REQUEST,
+            "Login provider changed",
+        );
+    }
     let provider = match oidc_provider::Entity::find_by_id(stored.provider_id)
         .one(&state.db)
         .await
@@ -1324,6 +1750,10 @@ async fn external_oidc_callback(
             )
         },
     };
+    if let Err(message) = validate_portal_idp_endpoints(&discovery) {
+        tracing::warn!(%message, "unified auth external OIDC endpoints rejected");
+        return text_response(StatusCode::BAD_GATEWAY, &message);
+    }
     let redirect_uri = format!("{}/login/oidc/callback", settings.issuer());
     let tokens = match oidc::exchange_code_config(
         &config,
@@ -1402,6 +1832,11 @@ async fn external_oidc_callback(
             let next = safe_next(Some(&stored.next));
             let mut response = Redirect::to(&next).into_response();
             if let Ok(value) = HeaderValue::from_str(&cookie) {
+                response.headers_mut().append(header::SET_COOKIE, value);
+            }
+            let clear_state =
+                external_state_cookie(&settings, &cookie_name, "", 0);
+            if let Ok(value) = HeaderValue::from_str(&clear_state) {
                 response.headers_mut().append(header::SET_COOKIE, value);
             }
             response
@@ -1492,9 +1927,29 @@ fn expected_redirect_uri(
                 "Site redirect_url must not contain credentials".to_string()
             );
         }
+        if configured.fragment().is_some() {
+            return Err(
+                "Site redirect_url must not contain a fragment".to_string()
+            );
+        }
+        if !redirect_uri_transport_ok(&configured) {
+            return Err(
+                "Site redirect_url must use HTTPS (HTTP is only allowed for loopback)"
+                    .to_string(),
+            );
+        }
         return Ok(configured_redirect_url.to_string());
     }
-    Ok(format!("{scheme}://{host}{redirect_path}"))
+    let derived = format!("{scheme}://{host}{redirect_path}");
+    let parsed = url::Url::parse(&derived)
+        .map_err(|_| "Site redirect_uri is invalid".to_string())?;
+    if !redirect_uri_transport_ok(&parsed) {
+        return Err(
+            "Site redirect_uri must use HTTPS (HTTP is only allowed for loopback)"
+                .to_string(),
+        );
+    }
+    Ok(derived)
 }
 
 async fn resolve_authorize_target(
@@ -1553,6 +2008,12 @@ async fn resolve_authorize_target(
             "redirect_uri must not contain a fragment",
         ));
     }
+    if !redirect_uri_transport_ok(&parsed) {
+        return Err(text_response(
+            StatusCode::BAD_REQUEST,
+            "redirect_uri must use HTTPS (HTTP is only allowed for loopback)",
+        ));
+    }
     let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
         return Err(text_response(
             StatusCode::BAD_REQUEST,
@@ -1593,11 +2054,7 @@ async fn resolve_authorize_target(
                         tracing::error!(error = %err, "unified auth site lookup failed");
                         text_response(StatusCode::INTERNAL_SERVER_ERROR, "Login failed")
                     })?;
-                sites.into_iter().find(|row| {
-                    row.alternate_domains
-                        .iter()
-                        .any(|domain| domain.eq_ignore_ascii_case(&host))
-                })
+                sites.into_iter().find(|row| site_matches_host(row, &host))
             }
         },
     };
@@ -1669,6 +2126,7 @@ async fn resolve_authorize_target(
     let extra = site_extra_claims(&oidc);
     Ok((site, oidc, scopes, extra))
 }
+
 async fn authorize(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2057,6 +2515,94 @@ mod tests {
             "/cb",
         )
         .is_err());
+        assert!(expected_redirect_uri(
+            "http://app1.example/cb",
+            "https",
+            "app1.example",
+            "/cb",
+        )
+        .is_err());
+        assert!(expected_redirect_uri(
+            "",
+            "http",
+            "app1.example",
+            "/oauth2/callback",
+        )
+        .is_err());
+        assert_eq!(
+            expected_redirect_uri("", "http", "127.0.0.1", "/cb").unwrap(),
+            "http://127.0.0.1/cb"
+        );
+    }
+
+    #[test]
+    fn wildcard_site_domains_match_only_real_subdomains() {
+        assert!(host_matches_site_domain("*.example.com", "app1.example.com"));
+        assert!(host_matches_site_domain(
+            "*.example.com",
+            "APP1.Example.COM."
+        ));
+        assert!(!host_matches_site_domain("*.example.com", "example.com"));
+        assert!(!host_matches_site_domain(
+            "*.example.com",
+            "evil-example.com"
+        ));
+        assert!(!host_matches_site_domain("*.example.com", ".example.com"));
+        assert!(host_matches_site_domain("app.example.com", "app.example.com"));
+        assert!(!host_matches_site_domain(
+            "app.example.com",
+            "other.example.com"
+        ));
+    }
+
+    #[test]
+    fn portal_origin_and_csrf_checks_reject_mismatches() {
+        assert!(same_portal_origin(
+            "https://sso.example",
+            "https://sso.example"
+        ));
+        assert!(same_portal_origin(
+            "http://127.0.0.1:18080",
+            "http://127.0.0.1:18080"
+        ));
+        assert!(!same_portal_origin(
+            "https://evil.example",
+            "https://sso.example"
+        ));
+        assert!(!same_portal_origin("", "https://sso.example"));
+        assert!(!same_portal_origin(
+            "https://sso.example/path",
+            "https://sso.example"
+        ));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("pingwaf_sso_csrf=csrf_ABC-123"),
+        );
+        assert!(portal_csrf_ok(&headers, "csrf_ABC-123"));
+        assert!(!portal_csrf_ok(&headers, "wrong"));
+        assert!(!portal_csrf_ok(&headers, ""));
+        assert!(!portal_csrf_ok(&HeaderMap::new(), "csrf_ABC-123"));
+    }
+
+    #[test]
+    fn default_view_reports_both_login_methods() {
+        let view = view_of(&PortalSettings::default());
+        assert_eq!(view.auth_mode, "both");
+        assert!(view.local_login_enabled);
+        assert!(view.oidc_login_enabled);
+    }
+
+    #[test]
+    fn portal_socket_must_be_loopback() {
+        assert_eq!(
+            parse_portal_socket("127.0.0.1:9081").unwrap(),
+            "127.0.0.1:9081".parse::<SocketAddr>().unwrap()
+        );
+        assert!(parse_portal_socket("0.0.0.0:9081").is_err());
+        assert!(parse_portal_socket("192.168.1.5:9081").is_err());
+        assert!(parse_portal_socket("not-a-socket").is_err());
     }
 
     #[test]
@@ -2118,6 +2664,13 @@ mod tests {
         );
         assert_eq!(safe_next(Some("https://evil.example")), "/");
         assert_eq!(safe_next(Some("//evil.example")), "/");
+        assert_eq!(safe_next(Some("/\\evil.example")), "/");
+        assert_eq!(safe_next(Some("/%5Cevil.example")), "/");
+        assert_eq!(safe_next(Some("/%5cevil.example")), "/");
+        assert_eq!(safe_next(Some("/line\r\nbreak")), "/");
+        assert_eq!(safe_next(Some("/login")), "/");
+        assert_eq!(safe_next(Some("/login?next=/x")), "/");
+        assert_eq!(safe_next(Some("/logout")), "/");
     }
 
     #[test]

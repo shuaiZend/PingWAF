@@ -1277,6 +1277,35 @@ The old `/account` page forwards to these surfaces, including its former
 section hashes. Profile, password and passkeys stay in the top-right
 **Account settings** menu.
 
+### Unified authentication portal (administrators)
+
+When several protected sites should share one login page and one external OIDC
+provider registration, configure **Security Assets → Site auth → Unified
+authentication**:
+
+1. Enable it, enter the portal origin (for example `sso.example`; HTTPS is
+   required outside `localhost`/loopback development), and choose Password,
+   OIDC, or both.
+2. The portal listens on `http://127.0.0.1:9081` by default
+   (`PINGWAF_UNIFIED_AUTH_ADDR` overrides it, loopback only). Add a normal site
+   whose upstream points to that address for the portal domain. Because the
+   listener is bound to the control-plane host's loopback interface, remote
+   agents need a tunnel/port-forward or a control-plane-local agent.
+3. Register the single callback `<portal-origin>/login/oidc/callback` with the
+   external OIDC provider.
+4. On each application site select the generated **PingWAF Unified Auth**
+   provider under its OIDC configuration. Application callbacks must use HTTPS
+   (HTTP is limited to loopback development); set an explicit `redirect_url`
+   when TLS terminates at Nginx/a load balancer or a non-default port is used.
+5. Password sign-in uses deployment visitor accounts: create them and grant
+   each visitor access to the target sites. Disabled accounts and revoked site
+   grants are refused on the next login/authorization.
+
+Unified authentication cannot be disabled while sites still reference its
+built-in provider; switch or disable their OIDC gate first. Config versions and
+encrypted backups intentionally omit the portal settings and key material, so
+re-save the portal configuration after restoring such a backup.
+
 ### Console OIDC (administrators)
 
 **Platform → Console auth → OIDC providers** adds identity providers that only

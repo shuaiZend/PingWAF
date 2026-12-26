@@ -36,6 +36,7 @@ export function UnifiedAuthCard({ canWrite }: { canWrite: boolean }) {
   const toast = useToast()
   const queryClient = useQueryClient()
   const [form, setForm] = useState<FormState>(EMPTY_FORM)
+  const [dirty, setDirty] = useState(false)
 
   const settingsQuery = useQuery({
     queryKey: unifiedAuthKeys.all,
@@ -50,7 +51,7 @@ export function UnifiedAuthCard({ canWrite }: { canWrite: boolean }) {
 
   const settings = settingsQuery.data
   const [syncedSettings, setSyncedSettings] = useState(settings)
-  if (settings && settings !== syncedSettings) {
+  if (settings && settings !== syncedSettings && !dirty) {
     setSyncedSettings(settings)
     setForm({
       enabled: settings.enabled,
@@ -58,6 +59,11 @@ export function UnifiedAuthCard({ canWrite }: { canWrite: boolean }) {
       auth_mode: settings.auth_mode,
       provider_id: settings.provider_id ?? '',
     })
+  }
+
+  const updateForm = (updater: (current: FormState) => FormState) => {
+    setDirty(true)
+    setForm(updater)
   }
 
   const externalProviders = (providersQuery.data ?? []).filter(
@@ -70,9 +76,10 @@ export function UnifiedAuthCard({ canWrite }: { canWrite: boolean }) {
         enabled: form.enabled,
         domain: form.domain.trim(),
         auth_mode: form.auth_mode,
-        provider_id: form.provider_id || undefined,
+        provider_id: form.provider_id || null,
       }),
     onSuccess: () => {
+      setDirty(false)
       toast.success(t('pages.siteAuth.unifiedSaved'))
       void queryClient.invalidateQueries({ queryKey: unifiedAuthKeys.all })
       void queryClient.invalidateQueries({ queryKey: oidcProviderKeys.all })
@@ -84,8 +91,9 @@ export function UnifiedAuthCard({ canWrite }: { canWrite: boolean }) {
     },
   })
 
-  const needsProvider = form.auth_mode !== 'local'
-  const blockedReason = !form.domain.trim()
+  const needsDomain = form.enabled
+  const needsProvider = form.enabled && form.auth_mode !== 'local'
+  const blockedReason = needsDomain && !form.domain.trim()
     ? t('pages.siteAuth.unifiedDomainHint')
     : needsProvider && !form.provider_id
       ? t('pages.siteAuth.unifiedProviderHint')
@@ -115,7 +123,7 @@ export function UnifiedAuthCard({ canWrite }: { canWrite: boolean }) {
               checked={form.enabled}
               disabled={!canWrite}
               onCheckedChange={(checked) =>
-                setForm((current) => ({ ...current, enabled: checked }))
+                updateForm((current) => ({ ...current, enabled: checked }))
               }
             />
             <Input
@@ -125,7 +133,7 @@ export function UnifiedAuthCard({ canWrite }: { canWrite: boolean }) {
               value={form.domain}
               disabled={!canWrite}
               onChange={(event) =>
-                setForm((current) => ({
+                updateForm((current) => ({
                   ...current,
                   domain: event.target.value,
                 }))
@@ -137,7 +145,7 @@ export function UnifiedAuthCard({ canWrite }: { canWrite: boolean }) {
                 value={form.auth_mode}
                 disabled={!canWrite}
                 onChange={(event) =>
-                  setForm((current) => ({
+                  updateForm((current) => ({
                     ...current,
                     auth_mode: event.target.value as UnifiedAuthMode,
                   }))
@@ -152,9 +160,9 @@ export function UnifiedAuthCard({ canWrite }: { canWrite: boolean }) {
                 label={t('pages.siteAuth.unifiedProvider')}
                 hint={t('pages.siteAuth.unifiedProviderHint')}
                 value={form.provider_id}
-                disabled={!canWrite || !needsProvider}
+                disabled={!canWrite}
                 onChange={(event) =>
-                  setForm((current) => ({
+                  updateForm((current) => ({
                     ...current,
                     provider_id: event.target.value,
                   }))

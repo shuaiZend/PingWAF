@@ -3164,6 +3164,8 @@ export interface OidcProvider {
   scopes: string[]
   /** Sites whose gate points here, so a delete can say what it would affect. */
   site_count: number
+  /** Generated and maintained by the unified auth portal; read-only here. */
+  managed: boolean
   created_at: string
   updated_at: string
 }
@@ -3470,5 +3472,6 @@ export interface UpdateUnifiedAuthRequest {
   enabled?: boolean
   domain?: string
   auth_mode?: UnifiedAuthMode
-  provider_id?: string
+  /** `null` clears the external IdP selection; omitting it keeps the stored one. */
+  provider_id?: string | null
 }

@@ -2331,6 +2331,7 @@
       "oidcProviderEnabled": "サイトで利用可能",
       "oidcProviderEnabledHint": "無効なプロバイダーは選択できず、使用中のサイトも認証を停止します。",
       "oidcProviderDisabled": "無効",
+      "oidcProviderManaged": "統合認証が管理",
       "oidcProviderSiteCount": "{{count}} サイト",
       "oidcProvidersEmpty": "ID プロバイダーがありません",
       "oidcProvidersEmptyHint": "追加すると、サイトのページをプロバイダーの背後に置けます。",

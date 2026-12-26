@@ -57,6 +57,9 @@ pub struct ProviderView {
     /// Sites whose gate points at this provider, so the dashboard can say
     /// what a delete or a disable would affect before it is attempted.
     pub site_count: u64,
+    /// True for the provider row generated and maintained by the unified auth
+    /// portal; it is read-only through this API.
+    pub managed: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
@@ -137,6 +140,8 @@ fn view_of(
     row: oidc_provider::Model,
     site_count: u64,
 ) -> Result<ProviderView, ApiError> {
+    let managed =
+        row.id == *crate::api::unified_auth::builtin_provider_id();
     Ok(ProviderView {
         id: row.id,
         name: row.name.clone(),
@@ -146,6 +151,7 @@ fn view_of(
         client_secret: mask_secret(&row.client_secret),
         scopes: crate::api::site_oidc::decode_scopes(&row.scopes)?,
         site_count,
+        managed,
         created_at: row.created_at,
         updated_at: row.updated_at,
     })
@@ -169,6 +175,11 @@ async fn create(
     Json(payload): Json<CreateProviderRequest>,
 ) -> Result<Json<ProviderView>, ApiError> {
     let name = validate_name(&payload.name)?;
+    if crate::api::unified_auth::is_reserved_builtin_provider_name(&name) {
+        return Err(ApiError::BadRequest(format!(
+            "'{name}' is reserved for the unified auth provider"
+        )));
+    }
     let issuer = validate_issuer(&payload.issuer)?;
     let client_id = validate_client_id(&payload.client_id)?;
     let scopes = normalize_scopes(payload.scopes.unwrap_or_default())?;
@@ -238,6 +249,13 @@ async fn update(
     let mut name = row.name.clone();
     if let Some(submitted) = payload.name {
         let candidate = validate_name(&submitted)?;
+        if crate::api::unified_auth::is_reserved_builtin_provider_name(
+            &candidate,
+        ) {
+            return Err(ApiError::BadRequest(format!(
+                "'{candidate}' is reserved for the unified auth provider"
+            )));
+        }
         if candidate != row.name {
             let taken = oidc_provider::Entity::find()
                 .filter(oidc_provider::Column::Name.eq(candidate.as_str()))
@@ -260,6 +278,19 @@ async fn update(
     let mut client_id = row.client_id.clone();
     if let Some(submitted) = payload.client_id {
         client_id = validate_client_id(&submitted)?;
+    }
+
+    if payload.enabled == Some(false)
+        && crate::api::unified_auth::provider_is_active_external_idp(
+            &state.db,
+            id,
+        )
+        .await?
+    {
+        return Err(ApiError::Conflict(
+            "this provider is the unified auth portal's external IdP; switch the portal to another provider or local login first"
+                .to_string(),
+        ));
     }
 
     let client_secret = match payload.client_secret {
@@ -335,6 +366,14 @@ async fn destroy(
         ));
     }
     let row = load(&state, id).await?;
+
+    if crate::api::unified_auth::provider_is_referenced(&state.db, id).await?
+    {
+        return Err(ApiError::Conflict(
+            "the unified auth portal still selects this provider as its external IdP; clear or change that selection first"
+                .to_string(),
+        ));
+    }
 
     // Refuse while sites still point here. The foreign key is `SET NULL`, so
     // the delete would succeed and leave each site silently unconfigured —

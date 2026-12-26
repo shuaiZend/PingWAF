@@ -249,7 +249,7 @@ pub struct UpdateOidcRequest {
 /// `Option<Option<T>>` with a plain `serde` derive collapses both to `None`,
 /// so a client could never clear `provider_id` once set. This keeps the two
 /// apart: absent leaves the stored value, `null` clears it.
-fn double_option<'de, D, T>(
+pub(crate) fn double_option<'de, D, T>(
     deserializer: D,
 ) -> Result<Option<Option<T>>, D::Error>
 where

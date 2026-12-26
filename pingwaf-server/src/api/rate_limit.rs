@@ -72,6 +72,13 @@ const SSO_AUTHORIZE: Rate = Rate {
     window: Duration::from_secs(60),
     limit: 120,
 };
+/// Portal token exchanges happen server-to-server from site OIDC plugins, so
+/// many users can share one agent address; give the credential-verified
+/// endpoint a separate, higher bucket rather than reusing the console one.
+const SSO_TOKEN_EXCHANGE: Rate = Rate {
+    window: Duration::from_secs(60),
+    limit: 600,
+};
 /// Admin-started identity-link flows per minute.
 const OIDC_LINK: Rate = Rate {
     window: Duration::from_secs(60),
@@ -268,7 +275,9 @@ fn portal_bucket_for(
         ("GET", "/login/oidc/callback") => {
             Some(("sso_oidc_callback", OIDC_CALLBACK))
         },
-        ("POST", "/oauth2/token") => Some(("sso_oidc_exchange", OIDC_EXCHANGE)),
+        ("POST", "/oauth2/token") => {
+            Some(("sso_oidc_exchange", SSO_TOKEN_EXCHANGE))
+        },
         ("GET", "/oauth2/authorize") => {
             Some(("sso_oidc_authorize", SSO_AUTHORIZE))
         },
@@ -461,6 +470,75 @@ mod tests {
         assert!(bucket_for(&axum::http::Method::POST, "/auth/other").is_none());
         assert!(bucket_for(&axum::http::Method::PUT, "/auth/password/reset")
             .is_none());
+    }
+
+    #[test]
+    fn portal_credential_endpoints_have_their_own_buckets() {
+        assert_eq!(
+            portal_bucket_for(
+                &axum::http::Method::POST,
+                "/login"
+            )
+            .map(|(bucket, _)| bucket),
+            Some("sso_login")
+        );
+        assert_eq!(
+            portal_bucket_for(
+                &axum::http::Method::GET,
+                "/oauth2/authorize"
+            )
+            .map(|(bucket, _)| bucket),
+            Some("sso_oidc_authorize")
+        );
+        assert_eq!(
+            portal_bucket_for(
+                &axum::http::Method::POST,
+                "/oauth2/token"
+            )
+            .map(|(bucket, _)| bucket),
+            Some("sso_oidc_exchange")
+        );
+        assert!(portal_bucket_for(
+            &axum::http::Method::GET,
+            "/oauth2/jwks"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn portal_client_ip_trusts_forwarding_headers_only_from_loopback() {
+        let mut loopback = request(
+            axum::http::Method::POST,
+            "/login",
+            "127.0.0.1",
+        );
+        loopback.headers_mut().insert(
+            axum::http::HeaderName::from_static("x-real-ip"),
+            "203.0.113.9".parse().unwrap(),
+        );
+        assert_eq!(portal_client_ip(&loopback), Some(ip("203.0.113.9")));
+
+        let mut remote = request(
+            axum::http::Method::POST,
+            "/login",
+            "10.0.0.5",
+        );
+        remote.headers_mut().insert(
+            axum::http::HeaderName::from_static("x-real-ip"),
+            "203.0.113.9".parse().unwrap(),
+        );
+        assert_eq!(portal_client_ip(&remote), Some(ip("10.0.0.5")));
+
+        let mut chain = request(
+            axum::http::Method::POST,
+            "/login",
+            "127.0.0.1",
+        );
+        chain.headers_mut().insert(
+            axum::http::HeaderName::from_static("x-forwarded-for"),
+            "198.51.100.1, 203.0.113.2".parse().unwrap(),
+        );
+        assert_eq!(portal_client_ip(&chain), Some(ip("203.0.113.2")));
     }
 
     #[test]
