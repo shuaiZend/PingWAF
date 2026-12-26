@@ -6,6 +6,13 @@
 use sea_orm::entity::prelude::*;
 use serde::Serialize;
 
+/// `source` value written by the heartbeat reconciliation: the row mirrors a
+/// block the agent reported and may be deleted when the report stops naming it.
+pub const SOURCE_HEARTBEAT: &str = "heartbeat";
+/// `source` value written by a manual block command: the row is a durable
+/// operator record and must never be deleted by heartbeat reconciliation.
+pub const SOURCE_MANUAL: &str = "manual";
+
 /// `agent_blocked_ips` — one row per (agent, site, ip) block in force.
 pub mod agent_blocked_ips {
     use super::*;
@@ -24,6 +31,8 @@ pub mod agent_blocked_ips {
         pub blocked_at: DateTimeUtc,
         /// None = permanent block (no automatic expiry).
         pub expires_at: Option<DateTimeUtc>,
+        /// `heartbeat` (agent report mirror) or `manual` (operator block).
+        pub source: String,
         pub created_at: DateTimeUtc,
         pub updated_at: DateTimeUtc,
     }

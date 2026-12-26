@@ -4,7 +4,7 @@
 //! afterwards: `register_agent` trades a long-lived API key for an agent token,
 //! and every other RPC verifies that token before touching the database.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -59,6 +59,7 @@ use crate::grpc::config::{
 use crate::grpc::registry::{
     AgentRegistry, ConfigDrift, HeartbeatMetrics, COMMAND_CHANNEL_CAPACITY,
 };
+use crate::models::agent_blocked_ips::SOURCE_HEARTBEAT;
 use crate::models::{
     access_log, action, agent, agent_blocked_ip, agent_metric, agent_status,
     api_key, certificate_events, certificate_links, geo_rules, host_sample,
@@ -665,7 +666,13 @@ impl ControlPlaneTrait for ControlPlaneService {
             .map(|site| site.id)
             .collect();
         let mut first = first;
-        filter_heartbeat_sites(&mut first, &visible);
+        if filter_heartbeat_sites(&mut first, &visible) > 0 {
+            // The agent sent a complete report, but this filter removed
+            // entries for sites it does not serve. It is no longer a
+            // complete report: persist_blocked_ips must not treat the
+            // remainder as a replacement for everything the agent had.
+            first.blocked_ips_truncated = true;
+        }
 
         let (sender, receiver) =
             mpsc::channel::<ServerCommand>(COMMAND_CHANNEL_CAPACITY);
@@ -710,7 +717,9 @@ impl ControlPlaneTrait for ControlPlaneService {
                     None
                 },
             } {
-                filter_heartbeat_sites(&mut message, &visible);
+                if filter_heartbeat_sites(&mut message, &visible) > 0 {
+                    message.blocked_ips_truncated = true;
+                }
                 cache_status
                     .record_heartbeat(agent_id, &message.site_statuses)
                     .await;
@@ -2921,20 +2930,25 @@ async fn sweep_host_samples(db: &DatabaseConnection) {
 /// rather than appends: rows the agent no longer reports are deleted, known
 /// keys are refreshed in place, and new keys inserted. Entries whose site id
 /// does not parse as a UUID are skipped — the edge only blocks synced sites.
+///
+/// Only `SOURCE_HEARTBEAT` rows take part in the replace: a manual block
+/// (`SOURCE_MANUAL`, written by `POST /blocked-ips/block`) is a durable
+/// operator record and must survive a heartbeat that has not caught up with
+/// the issued command yet. It may still be collided into by a report (the
+/// unique key covers all rows); the conflict update leaves its source alone.
 async fn persist_blocked_ips(
     db: &DatabaseConnection,
     agent_id: Uuid,
     blocked_ips: &[BlockedIp],
     truncated: bool,
 ) {
-    use std::collections::HashSet;
-
     // Empty is the common steady state. It means "no blocks": clear the
     // mirror with one DELETE instead of reading every row and then deleting
     // the stale set on every heartbeat.
     if blocked_ips.is_empty() {
         if let Err(err) = agent_blocked_ip::Entity::delete_many()
             .filter(agent_blocked_ip::Column::AgentId.eq(agent_id))
+            .filter(agent_blocked_ip::Column::Source.eq(SOURCE_HEARTBEAT))
             .exec(db)
             .await
         {
@@ -2968,6 +2982,7 @@ async fn persist_blocked_ips(
                 .expires_at
                 .as_ref()
                 .map(|exp| from_timestamp(Some(exp)))),
+            source: Set(SOURCE_HEARTBEAT.to_string()),
             created_at: Set(now),
             updated_at: Set(now),
             ..Default::default()
@@ -2976,6 +2991,7 @@ async fn persist_blocked_ips(
 
     let existing = match agent_blocked_ip::Entity::find()
         .filter(agent_blocked_ip::Column::AgentId.eq(agent_id))
+        .filter(agent_blocked_ip::Column::Source.eq(SOURCE_HEARTBEAT))
         .all(db)
         .await
     {
@@ -2989,15 +3005,7 @@ async fn persist_blocked_ips(
     // A truncated report is a bounded prefix, not the agent's full set:
     // deleting the rows it did not mention would revoke blocks the edge is
     // still enforcing. Only a complete report reconciles deletions.
-    let stale: Vec<i64> = if truncated {
-        Vec::new()
-    } else {
-        existing
-            .iter()
-            .filter(|row| !reported.contains(&(row.site_id, row.ip.clone())))
-            .map(|row| row.id)
-            .collect()
-    };
+    let stale = stale_heartbeat_rows(&existing, &reported, truncated);
     if !stale.is_empty() {
         if let Err(err) = agent_blocked_ip::Entity::delete_many()
             .filter(agent_blocked_ip::Column::Id.is_in(stale))
@@ -3031,6 +3039,27 @@ async fn persist_blocked_ips(
     {
         tracing::warn!(%agent_id, error = %err, "could not persist blocked IPs");
     }
+}
+
+/// Ids of heartbeat-owned mirror rows that a complete heartbeat report no
+/// longer names. Manual rows are outside this set by construction and by the
+/// explicit source check: they are durable operator records, never a mirror.
+fn stale_heartbeat_rows(
+    existing: &[agent_blocked_ip::Model],
+    reported: &HashSet<(Uuid, String)>,
+    truncated: bool,
+) -> Vec<i64> {
+    if truncated {
+        return Vec::new();
+    }
+    existing
+        .iter()
+        .filter(|row| {
+            row.source == SOURCE_HEARTBEAT
+                && !reported.contains(&(row.site_id, row.ip.clone()))
+        })
+        .map(|row| row.id)
+        .collect()
 }
 
 /// Builds one `agent_metrics` row from a streamed metric point.
@@ -4097,12 +4126,17 @@ impl SiteVisibility {
 }
 
 /// Drops heartbeat entries stamped with a site the reporting agent does not
-/// serve (D10).
+/// serve (D10). Returns how many `blocked_ips` entries it dropped, so the
+/// caller can mark a filtered report as partial (a filtered list is not the
+/// agent's complete block list and must not drive stale-row deletion).
 ///
 /// The heartbeat path writes certificate status/expiry, cache counters and
 /// the blocked-IP mirror, so an unfiltered `site_id` let a compromised edge
 /// rewrite another tenant's view (2026-11-13 audit, server-grpc-control-03).
-fn filter_heartbeat_sites(heartbeat: &mut AgentHeartbeat, visible: &[Uuid]) {
+fn filter_heartbeat_sites(
+    heartbeat: &mut AgentHeartbeat,
+    visible: &[Uuid],
+) -> usize {
     let statuses_before = heartbeat.site_statuses.len();
     heartbeat
         .site_statuses
@@ -4111,6 +4145,7 @@ fn filter_heartbeat_sites(heartbeat: &mut AgentHeartbeat, visible: &[Uuid]) {
     heartbeat
         .blocked_ips
         .retain(|blocked| site_stamp_is_visible(&blocked.site_id, visible));
+    let blocked_dropped = blocked_before - heartbeat.blocked_ips.len();
     let posture_before = heartbeat.tls_posture.len();
     heartbeat
         .tls_posture
@@ -4124,6 +4159,7 @@ fn filter_heartbeat_sites(heartbeat: &mut AgentHeartbeat, visible: &[Uuid]) {
             "heartbeat entries stamped with sites this agent does not serve"
         );
     }
+    blocked_dropped
 }
 
 fn parse_optional_uuid(raw: &str) -> Option<Uuid> {
@@ -4895,5 +4931,142 @@ mod tests {
             estimate_log_entry_bytes(&entry) >= LOG_BATCH_BYTES,
             "a body larger than the batch budget must trigger a flush"
         );
+    }
+
+    fn blocked_row(id: i64, source: &str, ip: &str) -> agent_blocked_ip::Model {
+        agent_blocked_ip::Model {
+            id,
+            agent_id: Uuid::nil(),
+            site_id: Uuid::nil(),
+            ip: ip.to_string(),
+            reason: None,
+            blocked_at: Utc::now(),
+            expires_at: None,
+            source: source.to_string(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    /// Issue #169: a heartbeat report must never prune a row written by the
+    /// manual-block endpoint, even when the report does not name its IP.
+    #[test]
+    fn stale_heartbeat_rows_never_selects_manual_rows() {
+        use crate::models::agent_blocked_ips::SOURCE_MANUAL;
+        use std::collections::HashSet;
+
+        let mut reported = HashSet::new();
+        reported.insert((Uuid::nil(), "203.0.113.9".to_string()));
+        let rows = vec![
+            blocked_row(1, SOURCE_HEARTBEAT, "203.0.113.1"),
+            blocked_row(2, SOURCE_MANUAL, "203.0.113.2"),
+            blocked_row(3, SOURCE_HEARTBEAT, "203.0.113.9"),
+        ];
+
+        assert_eq!(
+            stale_heartbeat_rows(&rows, &reported, false),
+            vec![1],
+            "only an unreported heartbeat row is stale; the manual row is durable"
+        );
+        assert!(
+            stale_heartbeat_rows(&rows, &reported, true).is_empty(),
+            "a truncated report reconciles no deletions"
+        );
+    }
+
+    #[test]
+    fn filter_heartbeat_sites_reports_dropped_blocked_entries() {
+        let served = Uuid::new_v4();
+        let mut heartbeat = AgentHeartbeat {
+            blocked_ips: vec![
+                BlockedIp {
+                    site_id: served.to_string(),
+                    ip: "203.0.113.1".to_string(),
+                    ..Default::default()
+                },
+                BlockedIp {
+                    site_id: Uuid::new_v4().to_string(),
+                    ip: "203.0.113.2".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(filter_heartbeat_sites(&mut heartbeat, &[served]), 1);
+        assert_eq!(heartbeat.blocked_ips.len(), 1);
+        assert_eq!(heartbeat.blocked_ips[0].ip, "203.0.113.1");
+    }
+
+    /// Issue #169 end-to-end guard at the DB layer: an empty/old heartbeat
+    /// report must not wipe the mirror row written by the manual-block API.
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL via PINGWAF_TEST_DATABASE_URL"]
+    async fn manual_blocked_row_survives_empty_heartbeat_reconcile() {
+        use crate::models::agent_blocked_ips::SOURCE_MANUAL;
+        use sea_orm::{ConnectionTrait, Database};
+
+        let url = std::env::var("PINGWAF_TEST_DATABASE_URL").unwrap();
+        let db = Database::connect(url).await.unwrap();
+        db.execute_unprepared(
+            "CREATE TEMP TABLE agent_blocked_ips (
+                id bigserial PRIMARY KEY,
+                agent_id uuid NOT NULL,
+                site_id uuid NOT NULL,
+                ip varchar(45) NOT NULL,
+                reason text,
+                blocked_at timestamptz NOT NULL,
+                expires_at timestamptz,
+                source varchar(16) NOT NULL DEFAULT 'heartbeat',
+                created_at timestamptz NOT NULL,
+                updated_at timestamptz NOT NULL
+            )",
+        )
+        .await
+        .unwrap();
+
+        let agent_id = Uuid::new_v4();
+        let site_id = Uuid::new_v4();
+        let now = Utc::now();
+        for (ip, source) in [
+            ("203.0.113.1", SOURCE_MANUAL),
+            ("203.0.113.2", SOURCE_HEARTBEAT),
+        ] {
+            agent_blocked_ip::ActiveModel {
+                agent_id: Set(agent_id),
+                site_id: Set(site_id),
+                ip: Set(ip.to_string()),
+                reason: Set(Some("test".to_string())),
+                blocked_at: Set(now),
+                expires_at: Set(None),
+                source: Set(source.to_string()),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+        }
+
+        // The old-heartbeat shape: empty is the common steady state.
+        persist_blocked_ips(&db, agent_id, &[], false).await;
+        let left: Vec<agent_blocked_ip::Model> =
+            agent_blocked_ip::Entity::find().all(&db).await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].ip, "203.0.113.1");
+        assert_eq!(left[0].source, SOURCE_MANUAL);
+
+        // A later report of the same manual IP collides with the manual row:
+        // the conflict update must not flip its source back to heartbeat.
+        let report = [BlockedIp {
+            site_id: site_id.to_string(),
+            ip: "203.0.113.1".to_string(),
+            reason: "heartbeat says".to_string(),
+            ..Default::default()
+        }];
+        persist_blocked_ips(&db, agent_id, &report, false).await;
+        let after = agent_blocked_ip::Entity::find().all(&db).await.unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].source, SOURCE_MANUAL);
     }
 }

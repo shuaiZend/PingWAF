@@ -13,6 +13,13 @@ import type {
 } from './types'
 
 /**
+ * Initial window for the traffic page. A 24h first load asks the control
+ * plane for a full day of aggregates; 1h keeps small deployments responsive
+ * (issue #169). The range selector still lets the operator widen it.
+ */
+export const DEFAULT_TRAFFIC_RANGE: TrafficRange = '1h'
+
+/**
  * Site traffic analytics — `/api/v1/analytics/traffic`.
  *
  * A thin site-scoped wrapper over the analytics endpoints. Omitting `siteId`
@@ -20,7 +27,7 @@ import type {
  * shows; administrators may span every site, other roles only their own.
  */
 export const trafficApi = {
-  overview: (siteId?: string, range: TrafficRange = '24h') =>
+  overview: (siteId?: string, range: TrafficRange = DEFAULT_TRAFFIC_RANGE) =>
     fetchTrafficOverview(siteId, range),
 
   summary: (siteId: string, params: RangeQuery = {}) =>
@@ -88,7 +95,7 @@ export function rangeQueryFor(range: TrafficRange): RangeQuery {
 /** Resolves every widget the traffic page renders in one pass. */
 export async function fetchTrafficOverview(
   siteId?: string,
-  range: TrafficRange = '24h',
+  range: TrafficRange = DEFAULT_TRAFFIC_RANGE,
 ): Promise<TrafficOverview> {
   const params: RangeQuery = { ...(siteId ? { site_id: siteId } : {}), ...rangeQueryFor(range) }
   const [summary, series, egress, topPaths, topIps, topRules, topAsns, statusCodes] =

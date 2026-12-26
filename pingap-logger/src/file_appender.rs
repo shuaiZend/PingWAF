@@ -34,10 +34,10 @@ struct RollingFileWriterParams {
     rolling: String,
 }
 
-impl TryFrom<&str> for RollingFileWriterParams {
-    type Error = Error;
+impl std::str::FromStr for RollingFileWriterParams {
+    type Err = Error;
 
-    fn try_from(value: &str) -> Result<Self> {
+    fn from_str(value: &str) -> Result<Self> {
         let (file, query) = value.split_once('?').unwrap_or((value, ""));
 
         let mut params: Self = if !query.is_empty() {
@@ -50,6 +50,14 @@ impl TryFrom<&str> for RollingFileWriterParams {
 
         params.file = file.to_string();
         Ok(params)
+    }
+}
+
+impl TryFrom<&str> for RollingFileWriterParams {
+    type Error = Error;
+
+    fn try_from(value: &str) -> Result<Self> {
+        value.parse()
     }
 }
 

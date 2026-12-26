@@ -88,9 +88,9 @@ pub struct HealthCheckConf {
     pub parallel_check: bool,
 }
 
-impl TryFrom<&str> for HealthCheckConf {
-    type Error = Error;
-    fn try_from(value: &str) -> Result<Self> {
+impl std::str::FromStr for HealthCheckConf {
+    type Err = Error;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         let value = Url::parse(value).map_err(|e| Error::UrlParse {
             source: e,
             url: value.to_string(),
@@ -202,6 +202,13 @@ impl TryFrom<&str> for HealthCheckConf {
             service,
             parallel_check,
         })
+    }
+}
+
+impl TryFrom<&str> for HealthCheckConf {
+    type Error = Error;
+    fn try_from(value: &str) -> Result<Self> {
+        value.parse()
     }
 }
 

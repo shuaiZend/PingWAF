@@ -10,6 +10,23 @@ verbatim for reference and attribution, and is not maintained here.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A top-client-IP quick block stays visible in the IP blacklist.** The
+  `agent_blocked_ips` mirror now records whether a row came from a heartbeat
+  report or from `POST /blocked-ips/block`: a heartbeat report can only
+  replace its own rows, so a manual block made from the traffic page's
+  「热门客户端 IP」快捷操作 is no longer deleted by a report that has not
+  caught up with the command yet and can always be unblocked from the console.
+  This fixes issue #169.
+
+### Changed
+
+- **The traffic page opens on 1h instead of 24h.** The shorter initial window
+  avoids a full-day aggregate on first load for small deployments; the range
+  selector still offers 24h, 7d and 30d. This is the second request in issue
+  #169.
+
 ## [PingWAF 0.33.40] — 2026-12-24
 
 ### Security
