@@ -49,7 +49,13 @@ import { Table, type Column } from '@/components/ui/Table'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { SkeletonStat } from '@/components/ui/Skeleton'
 import { ErrorState } from '@/components/ErrorState'
-import { trafficApi, trafficKeys, RANGE_HOURS, groupStatusCodes } from '@/api/traffic'
+import {
+  DEFAULT_TRAFFIC_RANGE,
+  trafficApi,
+  trafficKeys,
+  RANGE_HOURS,
+  groupStatusCodes,
+} from '@/api/traffic'
 import { aiCrawlApi, aiCrawlKeys } from '@/api/aiCrawl'
 import { analyticsApi, analyticsKeys } from '@/api/analytics'
 import { DonutChart } from '@/components/charts/DonutChart'
@@ -104,7 +110,7 @@ const tooltipStyle = {
 export function TrafficPanels({ siteId }: { siteId?: string }) {
   const { t } = useTranslation()
   const navigate = useNavigate()
-  const [range, setRange] = useState<TrafficRange>('24h')
+  const [range, setRange] = useState<TrafficRange>(DEFAULT_TRAFFIC_RANGE)
 
   const scoped = siteId !== undefined
 
