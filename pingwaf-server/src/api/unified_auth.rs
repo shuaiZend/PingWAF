@@ -767,13 +767,13 @@ fn ensure_portal_material(
         let rng = SystemRandom::new();
         let pkcs8 =
             EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
-                .map_err(|err| ApiError::internal_generic(err))?;
+                .map_err(ApiError::internal_generic)?;
         let key_pair = EcdsaKeyPair::from_pkcs8(
             &ECDSA_P256_SHA256_ASN1_SIGNING,
             pkcs8.as_ref(),
             &rng,
         )
-        .map_err(|err| ApiError::internal_generic(err))?;
+        .map_err(ApiError::internal_generic)?;
         let public = key_pair.public_key().as_ref();
         if public.len() != 65 || public[0] != 4 {
             return Err(ApiError::Internal(
@@ -819,7 +819,7 @@ async fn load_settings_by_db(
         return Ok(PortalSettings::default());
     };
     serde_json::from_str(&row.value)
-        .map_err(|err| ApiError::internal_generic(err))
+        .map_err(ApiError::internal_generic)
 }
 
 pub(crate) async fn enabled_in_db(
@@ -875,7 +875,7 @@ async fn save_settings(
     settings: &PortalSettings,
 ) -> Result<(), ApiError> {
     let value = serde_json::to_string(settings)
-        .map_err(|err| ApiError::internal_generic(err))?;
+        .map_err(ApiError::internal_generic)?;
     let now = Utc::now();
     let existing = instance_setting::Entity::find_by_id(SETTINGS_KEY)
         .one(&state.db)
@@ -1463,7 +1463,7 @@ async fn create_session_cookie(
         site_id: Set(settings.issuer()),
         visitor_id: Set(session.visitor_id),
         payload: Set(serde_json::to_value(session)
-            .map_err(|err| ApiError::internal_generic(err))?),
+            .map_err(ApiError::internal_generic)?),
         expires_at: Set(now + Duration::seconds(SESSION_TTL_SECONDS)),
         created_at: Set(now),
     }
@@ -1493,7 +1493,7 @@ async fn load_session(
         return Ok(None);
     }
     let session: PortalSession = serde_json::from_value(row.payload)
-        .map_err(|err| ApiError::internal_generic(err))?;
+        .map_err(ApiError::internal_generic)?;
     Ok(Some(session))
 }
 
