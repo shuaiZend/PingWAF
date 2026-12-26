@@ -20,6 +20,7 @@ use crate::api::common::{load_site_read, load_site_write, parse_uuid};
 use crate::api::error::ApiError;
 use crate::api::state::AppState;
 use crate::auth::AuthUser;
+use crate::models::agent_blocked_ips::SOURCE_MANUAL;
 use crate::models::{agent, agent_blocked_ip, security_event, site};
 use sea_orm::Set;
 
@@ -580,6 +581,7 @@ async fn manual_block(
             reason: Set(Some(reason.clone())),
             blocked_at: Set(now),
             expires_at: Set(expires_at),
+            source: Set(SOURCE_MANUAL.to_string()),
             created_at: Set(now),
             updated_at: Set(now),
             ..Default::default()
