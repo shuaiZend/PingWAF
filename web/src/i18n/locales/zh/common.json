@@ -3576,7 +3576,7 @@
       "unifiedEnabled": "启用统一认证",
       "unifiedEnabledHint": "启用后，应用站点可以选择内置的统一认证提供方。",
       "unifiedDomain": "门户域名",
-      "unifiedDomainHint": "指向统一认证站点的域名，例如 sso.example；仅本地测试时可填写 http(s) URL。",
+      "unifiedDomainHint": "指向统一认证站点的域名，例如 sso.pingwaf.local；仅本地测试时可填写 http(s) URL。",
       "unifiedAuthMode": "登录方式",
       "unifiedAuthModeLocal": "仅账号密码",
       "unifiedAuthModeOidc": "仅 OIDC",

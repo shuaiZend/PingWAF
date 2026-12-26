@@ -129,7 +129,7 @@ export function UnifiedAuthCard({ canWrite }: { canWrite: boolean }) {
             <Input
               label={t('pages.siteAuth.unifiedDomain')}
               hint={t('pages.siteAuth.unifiedDomainHint')}
-              placeholder="sso.example"
+              placeholder="sso.pingwaf.local"
               value={form.domain}
               disabled={!canWrite}
               onChange={(event) =>

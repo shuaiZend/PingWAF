@@ -3567,7 +3567,7 @@
       "unifiedEnabled": "統合認証を有効にする",
       "unifiedEnabledHint": "有効にすると、アプリケーションサイトから組み込みプロバイダーを選択できます。",
       "unifiedDomain": "ポータルドメイン",
-      "unifiedDomainHint": "ポータルサイトを指すドメイン（例: sso.example）。ローカルテスト時のみ http(s) URL を入力できます。",
+      "unifiedDomainHint": "ポータルサイトを指すドメイン（例: sso.pingwaf.local）。ローカルテスト時のみ http(s) URL を入力できます。",
       "unifiedAuthMode": "ログイン方式",
       "unifiedAuthModeLocal": "パスワードのみ",
       "unifiedAuthModeOidc": "OIDC のみ",

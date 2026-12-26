@@ -1283,7 +1283,7 @@ When several protected sites should share one login page and one external OIDC
 provider registration, configure **Security Assets → Site auth → Unified
 authentication**:
 
-1. Enable it, enter the portal origin (for example `sso.example`; HTTPS is
+1. Enable it, enter the portal origin (for example `sso.pingwaf.local`; HTTPS is
    required outside `localhost`/loopback development), and choose Password,
    OIDC, or both.
 2. The portal listens on `http://127.0.0.1:9081` by default

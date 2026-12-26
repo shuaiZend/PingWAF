@@ -1,7 +1,7 @@
 //! Unified authentication portal.
 //!
 //! PingWAF can host one central login portal behind a normal site (for example
-//! `sso.example` -> `http://127.0.0.1:9081`). Applications keep using the
+//! `sso.pingwaf.local` -> `http://127.0.0.1:9081`). Applications keep using the
 //! existing per-site `oidc` plugin, but point it at this portal as their OIDC
 //! provider. The portal federates to one configured external OIDC provider and
 //! also accepts deployment visitor accounts/passwords, so the external IdP only
@@ -2471,21 +2471,21 @@ mod tests {
     #[test]
     fn public_url_normalization_accepts_domain_or_origin() {
         assert_eq!(
-            normalize_public_url("sso.example").unwrap(),
-            "https://sso.example"
+            normalize_public_url("sso.pingwaf.local").unwrap(),
+            "https://sso.pingwaf.local"
         );
         assert_eq!(
-            normalize_public_url(" https://sso.example/ ").unwrap(),
-            "https://sso.example"
+            normalize_public_url(" https://sso.pingwaf.local/ ").unwrap(),
+            "https://sso.pingwaf.local"
         );
         assert_eq!(
             normalize_public_url("http://127.0.0.1:18080").unwrap(),
             "http://127.0.0.1:18080"
         );
-        assert!(normalize_public_url("sso.example/path").is_err());
-        assert!(normalize_public_url("ftp://sso.example").is_err());
-        assert!(normalize_public_url("http://sso.example").is_err());
-        assert!(normalize_public_url("https://u:p@sso.example").is_err());
+        assert!(normalize_public_url("sso.pingwaf.local/path").is_err());
+        assert!(normalize_public_url("ftp://sso.pingwaf.local").is_err());
+        assert!(normalize_public_url("http://sso.pingwaf.local").is_err());
+        assert!(normalize_public_url("https://u:p@sso.pingwaf.local").is_err());
     }
 
     #[test]
@@ -2493,33 +2493,33 @@ mod tests {
         let expected = expected_redirect_uri(
             "",
             "https",
-            "app1.example",
+            "app1.example.com",
             "/oauth2/callback",
         )
         .unwrap();
-        assert_eq!("https://app1.example/oauth2/callback", expected);
-        assert_ne!("http://app1.example/oauth2/callback", expected);
-        assert_ne!("https://app1.example:8443/oauth2/callback", expected);
-        assert_ne!("https://user@app1.example/oauth2/callback", expected);
-        assert_ne!("https://app1.example/oauth2/callback?x=1", expected);
+        assert_eq!("https://app1.example.com/oauth2/callback", expected);
+        assert_ne!("http://app1.example.com/oauth2/callback", expected);
+        assert_ne!("https://app1.example.com:8443/oauth2/callback", expected);
+        assert_ne!("https://user@app1.example.com/oauth2/callback", expected);
+        assert_ne!("https://app1.example.com/oauth2/callback?x=1", expected);
         assert!(expected_redirect_uri(
-            "https://u:p@app1.example/cb",
+            "https://u:p@app1.example.com/cb",
             "https",
-            "app1.example",
+            "app1.example.com",
             "/cb",
         )
         .is_err());
         assert!(expected_redirect_uri(
-            "http://app1.example/cb",
+            "http://app1.example.com/cb",
             "https",
-            "app1.example",
+            "app1.example.com",
             "/cb",
         )
         .is_err());
         assert!(expected_redirect_uri(
             "",
             "http",
-            "app1.example",
+            "app1.example.com",
             "/oauth2/callback",
         )
         .is_err());
@@ -2558,21 +2558,21 @@ mod tests {
     #[test]
     fn portal_origin_and_csrf_checks_reject_mismatches() {
         assert!(same_portal_origin(
-            "https://sso.example",
-            "https://sso.example"
+            "https://sso.pingwaf.local",
+            "https://sso.pingwaf.local"
         ));
         assert!(same_portal_origin(
             "http://127.0.0.1:18080",
             "http://127.0.0.1:18080"
         ));
         assert!(!same_portal_origin(
-            "https://evil.example",
-            "https://sso.example"
+            "https://evil.example.com",
+            "https://sso.pingwaf.local"
         ));
-        assert!(!same_portal_origin("", "https://sso.example"));
+        assert!(!same_portal_origin("", "https://sso.pingwaf.local"));
         assert!(!same_portal_origin(
-            "https://sso.example/path",
-            "https://sso.example"
+            "https://sso.pingwaf.local/path",
+            "https://sso.pingwaf.local"
         ));
 
         let mut headers = HeaderMap::new();
@@ -2662,11 +2662,11 @@ mod tests {
             safe_next(Some("/oauth2/authorize?x=1")),
             "/oauth2/authorize?x=1"
         );
-        assert_eq!(safe_next(Some("https://evil.example")), "/");
-        assert_eq!(safe_next(Some("//evil.example")), "/");
-        assert_eq!(safe_next(Some("/\\evil.example")), "/");
-        assert_eq!(safe_next(Some("/%5Cevil.example")), "/");
-        assert_eq!(safe_next(Some("/%5cevil.example")), "/");
+        assert_eq!(safe_next(Some("https://evil.example.com")), "/");
+        assert_eq!(safe_next(Some("//evil.example.com")), "/");
+        assert_eq!(safe_next(Some("/\\evil.example.com")), "/");
+        assert_eq!(safe_next(Some("/%5Cevil.example.com")), "/");
+        assert_eq!(safe_next(Some("/%5cevil.example.com")), "/");
         assert_eq!(safe_next(Some("/line\r\nbreak")), "/");
         assert_eq!(safe_next(Some("/login")), "/");
         assert_eq!(safe_next(Some("/login?next=/x")), "/");
@@ -2683,9 +2683,9 @@ mod tests {
             end_session_endpoint: None,
         };
         assert!(validate_portal_idp_endpoints(&discovery).is_ok());
-        discovery.token_endpoint = "http://idp.example/token".into();
+        discovery.token_endpoint = "http://idp.example.com/token".into();
         assert!(validate_portal_idp_endpoints(&discovery).is_err());
-        discovery.token_endpoint = "https://idp.example/token".into();
+        discovery.token_endpoint = "https://idp.example.com/token".into();
         assert!(validate_portal_idp_endpoints(&discovery).is_ok());
     }
 
@@ -2705,7 +2705,7 @@ mod tests {
         header.kid = Some(settings.kid.clone());
         let token = encode(
             &header,
-            &json!({"iss": "https://sso.example", "sub": "test", "exp": 4102444800u64}),
+            &json!({"iss": "https://sso.pingwaf.local", "sub": "test", "exp": 4102444800u64}),
             &key,
         )
         .unwrap();

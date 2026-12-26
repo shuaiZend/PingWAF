@@ -3576,7 +3576,7 @@
       "unifiedEnabled": "Enable unified authentication",
       "unifiedEnabledHint": "When enabled, the built-in provider can be selected by application sites.",
       "unifiedDomain": "Portal domain",
-      "unifiedDomainHint": "Domain pointing to the portal site, for example sso.example. Use an http(s) URL only for local testing.",
+      "unifiedDomainHint": "Domain pointing to the portal site, for example sso.pingwaf.local. Use an http(s) URL only for local testing.",
       "unifiedAuthMode": "Login methods",
       "unifiedAuthModeLocal": "Password only",
       "unifiedAuthModeOidc": "OIDC only",
