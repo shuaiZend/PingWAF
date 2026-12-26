@@ -327,6 +327,40 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
         );
     }
 
+    // ── 6g. Unified auth portal (loopback only) ─────────────────────────────
+    // The portal is exposed publicly as a normal site whose upstream points
+    // at this loopback address; it must never be bound to a public interface
+    // directly.
+    let portal_addr = api::unified_auth::portal_upstream();
+    match portal_addr.parse::<SocketAddr>() {
+        Ok(addr) => match TcpListener::bind(addr).await {
+            Ok(listener) => {
+                let router = api::unified_auth::portal_router()
+                    .with_state(state.clone());
+                tokio::spawn(async move {
+                    if let Err(err) = axum::serve(listener, router).await {
+                        tracing::error!(error = %err, "unified auth portal error");
+                    }
+                });
+                tracing::info!(%addr, "unified auth portal listening (loopback)");
+            },
+            Err(err) => {
+                tracing::warn!(
+                    %addr,
+                    error = %err,
+                    "unified auth portal could not bind; unified login is unavailable"
+                );
+            },
+        },
+        Err(err) => {
+            tracing::warn!(
+                addr = %portal_addr,
+                error = %err,
+                "invalid unified auth portal address"
+            );
+        },
+    }
+
     // ── 7. HTTP (Axum) ───────────────────────────────────────────────────────
     let http_listener = TcpListener::bind(http_addr).await.map_err(|err| {
         anyhow::anyhow!("failed to bind HTTP address {http_addr}: {err}")

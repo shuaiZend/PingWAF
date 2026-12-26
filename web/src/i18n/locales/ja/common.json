@@ -3560,7 +3560,26 @@
     "siteAuth": {
       "title": "サイト認証",
       "description": "保護されたサイトが使用する ID プロバイダーと訪問者アカウント。",
-      "quickNav": "クイックナビゲーション"
+      "quickNav": "クイックナビゲーション",
+      "unifiedTitle": "統合認証",
+      "unifiedDescription": "1 つのポータルドメインで OIDC とパスワード認証を提供し、外部 ID プロバイダーのコールバック URL を 1 つにまとめます。",
+      "unifiedEnabled": "統合認証を有効にする",
+      "unifiedEnabledHint": "有効にすると、アプリケーションサイトから組み込みプロバイダーを選択できます。",
+      "unifiedDomain": "ポータルドメイン",
+      "unifiedDomainHint": "ポータルサイトを指すドメイン（例: sso.example）。ローカルテスト時のみ http(s) URL を入力できます。",
+      "unifiedAuthMode": "ログイン方式",
+      "unifiedAuthModeLocal": "パスワードのみ",
+      "unifiedAuthModeOidc": "OIDC のみ",
+      "unifiedAuthModeBoth": "パスワードと OIDC",
+      "unifiedProvider": "外部 OIDC プロバイダー",
+      "unifiedProviderHint": "ポータル自体の OIDC ログインに使用します。",
+      "unifiedProviderNone": "未選択",
+      "unifiedCallback": "外部 OIDC コールバック URL",
+      "unifiedInternalUpstream": "ポータル内部アップストリーム",
+      "unifiedInternalUpstreamHint": "ポータルドメインの通常サイトをこのアップストリームで追加し、アプリケーションサイトの OIDC 設定で PingWAF Unified Auth を選択してください。",
+      "unifiedSave": "統合認証を保存",
+      "unifiedSaved": "統合認証を保存しました",
+      "unifiedSaveFailed": "統合認証の保存に失敗しました"
     },
     "apiKeys": {
       "title": "API キー",

@@ -227,6 +227,12 @@ async fn update(
     Json(payload): Json<UpdateProviderRequest>,
 ) -> Result<Json<ProviderView>, ApiError> {
     let id = parse_uuid(&provider_id)?;
+    if id == *crate::api::unified_auth::builtin_provider_id() {
+        return Err(ApiError::BadRequest(
+            "the unified auth provider is managed from the site-auth page"
+                .to_string(),
+        ));
+    }
     let row = load(&state, id).await?;
 
     let mut name = row.name.clone();
@@ -322,6 +328,12 @@ async fn destroy(
     Path(provider_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let id = parse_uuid(&provider_id)?;
+    if id == *crate::api::unified_auth::builtin_provider_id() {
+        return Err(ApiError::BadRequest(
+            "the unified auth provider is managed from the site-auth page"
+                .to_string(),
+        ));
+    }
     let row = load(&state, id).await?;
 
     // Refuse while sites still point here. The foreign key is `SET NULL`, so

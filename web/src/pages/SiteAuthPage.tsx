@@ -4,10 +4,12 @@ import { useLocation } from 'react-router-dom'
 import { PageHeader } from '@/components/PageHeader'
 import { QuickNav } from '@/components/ui/QuickNav'
 import { OidcProvidersCard } from '@/components/account/OidcProvidersCard'
+import { UnifiedAuthCard } from '@/components/account/UnifiedAuthCard'
 import { VisitorsCard } from '@/components/account/VisitorsCard'
 import { useCanWrite } from '@/hooks'
 
 const SECTIONS = [
+  { id: 'unified-auth', labelKey: 'pages.siteAuth.unifiedTitle' },
   { id: 'oidc-providers', labelKey: 'pages.account.oidcProviders' },
   { id: 'visitors', labelKey: 'pages.account.visitors' },
 ] as const
@@ -45,6 +47,9 @@ export function SiteAuthPage() {
       <div className="flex max-w-6xl items-start gap-8">
         <QuickNav ariaLabel={t('pages.siteAuth.quickNav')} items={navItems} />
         <div className="flex min-w-0 max-w-4xl flex-1 flex-col gap-4">
+          <section id="unified-auth" className="scroll-mt-6">
+            <UnifiedAuthCard canWrite={canWrite} />
+          </section>
           <section id="oidc-providers" className="scroll-mt-6">
             <OidcProvidersCard canWrite={canWrite} />
           </section>

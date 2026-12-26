@@ -26,6 +26,28 @@ pub struct Discovery {
     pub end_session_endpoint: Option<String>,
 }
 
+
+/// The provider settings needed by the OIDC client, independent of which
+/// table the provider was loaded from (console or site authentication).
+#[derive(Clone, Debug)]
+pub struct OidcClientConfig {
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret: String,
+    pub allow_insecure_http: bool,
+}
+
+impl From<&console_oidc_provider::Model> for OidcClientConfig {
+    fn from(provider: &console_oidc_provider::Model) -> Self {
+        Self {
+            issuer: provider.issuer.clone(),
+            client_id: provider.client_id.clone(),
+            client_secret: provider.client_secret.clone(),
+            allow_insecure_http: provider.allow_insecure_http,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct OidcError(pub String);
 
@@ -71,7 +93,13 @@ fn endpoint_ok(raw: &str, allow_insecure: bool) -> Result<Url, OidcError> {
 pub async fn discover(
     provider: &console_oidc_provider::Model,
 ) -> Result<Discovery, OidcError> {
-    let issuer = provider.issuer.trim_end_matches('/');
+    discover_config(&OidcClientConfig::from(provider)).await
+}
+
+pub async fn discover_config(
+    config: &OidcClientConfig,
+) -> Result<Discovery, OidcError> {
+    let issuer = config.issuer.trim_end_matches('/');
     let url = format!("{issuer}/.well-known/openid-configuration");
     let response = client()?.get(&url).send().await?;
     if !response.status().is_success() {
@@ -95,17 +123,34 @@ pub async fn discover(
     }
     let _ = endpoint_ok(
         &discovery.authorization_endpoint,
-        provider.allow_insecure_http,
+        config.allow_insecure_http,
     )?;
     let _ =
-        endpoint_ok(&discovery.token_endpoint, provider.allow_insecure_http)?;
-    let _ = endpoint_ok(&discovery.jwks_uri, provider.allow_insecure_http)?;
+        endpoint_ok(&discovery.token_endpoint, config.allow_insecure_http)?;
+    let _ =
+        endpoint_ok(&discovery.jwks_uri, config.allow_insecure_http)?;
     Ok(discovery)
 }
-
 /// Exchanges an authorization code for tokens.
 pub async fn exchange_code(
     provider: &console_oidc_provider::Model,
+    discovery: &Discovery,
+    code: &str,
+    redirect_uri: &str,
+    code_verifier: &str,
+) -> Result<Value, OidcError> {
+    exchange_code_config(
+        &OidcClientConfig::from(provider),
+        discovery,
+        code,
+        redirect_uri,
+        code_verifier,
+    )
+    .await
+}
+
+pub async fn exchange_code_config(
+    config: &OidcClientConfig,
     discovery: &Discovery,
     code: &str,
     redirect_uri: &str,
@@ -116,10 +161,10 @@ pub async fn exchange_code(
         ("code", code),
         ("redirect_uri", redirect_uri),
         ("code_verifier", code_verifier),
-        ("client_id", provider.client_id.as_str()),
+        ("client_id", config.client_id.as_str()),
     ];
     let http = client()?;
-    let response = if provider.client_secret.is_empty() {
+    let response = if config.client_secret.is_empty() {
         http.post(&discovery.token_endpoint)
             .form(&form)
             .send()
@@ -130,7 +175,7 @@ pub async fn exchange_code(
         // failed Basic attempt is retried once with client_secret in the body.
         let basic = http
             .post(&discovery.token_endpoint)
-            .basic_auth(&provider.client_id, Some(&provider.client_secret))
+            .basic_auth(&config.client_id, Some(&config.client_secret))
             .form(&form)
             .send()
             .await?;
@@ -138,7 +183,7 @@ pub async fn exchange_code(
             basic
         } else {
             let mut form = form.clone();
-            form.push(("client_secret", provider.client_secret.as_str()));
+            form.push(("client_secret", config.client_secret.as_str()));
             http.post(&discovery.token_endpoint)
                 .form(&form)
                 .send()
@@ -158,10 +203,15 @@ pub async fn exchange_code(
     serde_json::from_slice(&bytes)
         .map_err(|err| OidcError(format!("invalid token response: {err}")))
 }
-
 /// Fetches the provider JWKS.
 pub async fn jwks(
     _provider: &console_oidc_provider::Model,
+    discovery: &Discovery,
+) -> Result<JwkSet, OidcError> {
+    fetch_jwks(discovery).await
+}
+
+pub async fn fetch_jwks(
     discovery: &Discovery,
 ) -> Result<JwkSet, OidcError> {
     let response = client()?.get(&discovery.jwks_uri).send().await?;
@@ -178,7 +228,6 @@ pub async fn jwks(
     serde_json::from_slice(&bytes)
         .map_err(|err| OidcError(format!("invalid JWKS: {err}")))
 }
-
 fn allowed_algorithm(alg: Algorithm) -> bool {
     matches!(alg, Algorithm::RS256 | Algorithm::ES256 | Algorithm::PS256)
 }
@@ -186,6 +235,20 @@ fn allowed_algorithm(alg: Algorithm) -> bool {
 /// Validates the ID token and returns its claims.
 pub fn validate_id_token(
     provider: &console_oidc_provider::Model,
+    jwks: &JwkSet,
+    id_token: &str,
+    nonce: &str,
+) -> Result<Value, OidcError> {
+    validate_id_token_config(
+        &OidcClientConfig::from(provider),
+        jwks,
+        id_token,
+        nonce,
+    )
+}
+
+pub fn validate_id_token_config(
+    config: &OidcClientConfig,
     jwks: &JwkSet,
     id_token: &str,
     nonce: &str,
@@ -206,8 +269,8 @@ pub fn validate_id_token(
     };
     let mut validation = Validation::new(header.alg);
     validation.leeway = 60;
-    validation.set_issuer(&[provider.issuer.trim_end_matches('/')]);
-    validation.set_audience(&[provider.client_id.as_str()]);
+    validation.set_issuer(&[config.issuer.trim_end_matches('/')]);
+    validation.set_audience(&[config.client_id.as_str()]);
     validation.validate_nbf = true;
     let token = decode::<Value>(id_token, &key, &validation)?;
     let claims = token.claims;
@@ -219,14 +282,13 @@ pub fn validate_id_token(
     if let Some(aud) = claims.get("aud").and_then(Value::as_array) {
         if aud.len() > 1 {
             let azp = claims.get("azp").and_then(Value::as_str);
-            if azp != Some(provider.client_id.as_str()) {
+            if azp != Some(config.client_id.as_str()) {
                 return Err(OidcError("ID token azp does not match".into()));
             }
         }
     }
     Ok(claims)
 }
-
 /// Extracts a string claim.
 pub fn claim_str<'a>(claims: &'a Value, name: &str) -> Option<&'a str> {
     claims.get(name).and_then(Value::as_str)

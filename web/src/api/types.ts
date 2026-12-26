@@ -3447,3 +3447,28 @@ export interface ConsoleAuthPolicy {
 export interface ConsoleLinkStart {
   url: string
 }
+
+/* ── Unified auth portal ──────────────────────────────────────────── */
+
+export type UnifiedAuthMode = 'local' | 'oidc' | 'both'
+
+/** `GET/PUT /api/v1/unified-auth`. Secrets are never returned. */
+export interface UnifiedAuthSettings {
+  enabled: boolean
+  domain: string
+  public_url: string
+  auth_mode: UnifiedAuthMode
+  provider_id: string | null
+  builtin_provider_id: string
+  callback_url: string
+  local_login_enabled: boolean
+  oidc_login_enabled: boolean
+  internal_upstream: string
+}
+
+export interface UpdateUnifiedAuthRequest {
+  enabled?: boolean
+  domain?: string
+  auth_mode?: UnifiedAuthMode
+  provider_id?: string
+}

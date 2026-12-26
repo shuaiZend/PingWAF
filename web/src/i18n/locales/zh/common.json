@@ -3569,7 +3569,26 @@
     "siteAuth": {
       "title": "站点认证",
       "description": "受保护站点使用的身份源与访客账号。",
-      "quickNav": "快速导航"
+      "quickNav": "快速导航",
+      "unifiedTitle": "统一认证",
+      "unifiedDescription": "通过一个统一门户域名为应用提供 OIDC 和账号密码认证，外部身份源只需要配置一个回调地址。",
+      "unifiedEnabled": "启用统一认证",
+      "unifiedEnabledHint": "启用后，应用站点可以选择内置的统一认证提供方。",
+      "unifiedDomain": "门户域名",
+      "unifiedDomainHint": "指向统一认证站点的域名，例如 sso.example；仅本地测试时可填写 http(s) URL。",
+      "unifiedAuthMode": "登录方式",
+      "unifiedAuthModeLocal": "仅账号密码",
+      "unifiedAuthModeOidc": "仅 OIDC",
+      "unifiedAuthModeBoth": "账号密码和 OIDC",
+      "unifiedProvider": "外部 OIDC 身份源",
+      "unifiedProviderHint": "统一门户使用该身份源完成 OIDC 登录。",
+      "unifiedProviderNone": "未选择",
+      "unifiedCallback": "外部 OIDC 回调地址",
+      "unifiedInternalUpstream": "门户内部反向代理地址",
+      "unifiedInternalUpstreamHint": "请为门户域名添加一个普通站点并指向该上游，然后在应用站点的 OIDC 配置中选择 PingWAF Unified Auth。",
+      "unifiedSave": "保存统一认证",
+      "unifiedSaved": "统一认证已保存",
+      "unifiedSaveFailed": "保存统一认证失败"
     },
     "apiKeys": {
       "title": "API 密钥",
