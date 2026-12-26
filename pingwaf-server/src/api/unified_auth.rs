@@ -1855,16 +1855,10 @@ async fn external_oidc_callback(
     };
     let state_value = query.state.clone();
     let response =
-        external_oidc_callback_inner(&state, &settings, &headers, query)
-            .await;
+        external_oidc_callback_inner(&state, &settings, &headers, query).await;
     if let Some(state_value) = state_value {
-        let cookie_name =
-            external_state_cookie_name(&state_value, &settings);
-        return clear_external_state_cookie(
-            response,
-            &settings,
-            &cookie_name,
-        );
+        let cookie_name = external_state_cookie_name(&state_value, &settings);
+        return clear_external_state_cookie(response, &settings, &cookie_name);
     }
     response
 }
@@ -2669,7 +2663,10 @@ async fn token(
         },
         Err(err) => {
             tracing::error!(error = %err, "unified auth token site lookup failed");
-            return text_response(StatusCode::INTERNAL_SERVER_ERROR, "Login failed");
+            return text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Login failed",
+            );
         },
     };
     if !site_oidc.enabled
@@ -2695,7 +2692,10 @@ async fn token(
             },
             Err(err) => {
                 tracing::error!(error = %err, "unified auth token visitor lookup failed");
-                return text_response(StatusCode::INTERNAL_SERVER_ERROR, "Login failed");
+                return text_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Login failed",
+                );
             },
         };
         if visitor.disabled
@@ -2721,7 +2721,10 @@ async fn token(
             },
             Err(err) => {
                 tracing::error!(error = %err, "unified auth token grant lookup failed");
-                return text_response(StatusCode::INTERNAL_SERVER_ERROR, "Login failed");
+                return text_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Login failed",
+                );
             },
         }
     }
@@ -2783,7 +2786,10 @@ async fn token(
         },
         Err(err) => {
             tracing::error!(error = %err, "unified auth code consume failed");
-            return text_response(StatusCode::INTERNAL_SERVER_ERROR, "Login failed");
+            return text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Login failed",
+            );
         },
     }
     let mut response = Json(json!({
