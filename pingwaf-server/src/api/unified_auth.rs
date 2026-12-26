@@ -19,6 +19,7 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use chrono::{Duration, Utc};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+use ring::constant_time::verify_slices_are_equal;
 use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 use sea_orm::{
@@ -30,6 +31,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::api::error::ApiError;
+use crate::api::rate_limit;
 use crate::api::state::AppState;
 use crate::auth::AdminUser;
 use crate::auth::oidc::{self, OidcClientConfig};
@@ -52,6 +54,7 @@ pub fn builtin_provider_id() -> &'static Uuid {
 pub const BUILTIN_PROVIDER_NAME: &str = "PingWAF Unified Auth";
 pub const PORTAL_CLIENT_ID: &str = "pingwaf-unified-auth";
 pub const SESSION_COOKIE: &str = "pingwaf_sso_session";
+const EXTERNAL_STATE_COOKIE: &str = "pingwaf_sso_oidc_state";
 const SESSION_TTL_SECONDS: i64 = 12 * 3600;
 const OIDC_STATE_TTL_SECONDS: i64 = 600;
 const OIDC_CODE_TTL_SECONDS: i64 = 120;
@@ -179,6 +182,7 @@ pub fn portal_router() -> Router<AppState> {
         .route("/oauth2/token", post(token))
         .route("/oauth2/jwks", get(jwks))
         .fallback(portal_not_found)
+        .layer(axum::middleware::from_fn(rate_limit::auth_rate_limit))
         .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
 }
 
@@ -553,6 +557,17 @@ fn session_cookie(settings: &PortalSettings, value: &str, max_age: i64) -> Strin
     let secure = if settings.secure_cookie() { "; Secure" } else { "" };
     format!(
         "{SESSION_COOKIE}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"
+    )
+}
+
+fn external_state_cookie(
+    settings: &PortalSettings,
+    value: &str,
+    max_age: i64,
+) -> String {
+    let secure = if settings.secure_cookie() { "; Secure" } else { "" };
+    format!(
+        "{EXTERNAL_STATE_COOKIE}={value}; Path=/login/oidc/callback; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"
     )
 }
 
@@ -935,7 +950,16 @@ async fn external_oidc_start(
             .append_pair("code_challenge", &challenge)
             .append_pair("code_challenge_method", "S256");
     }
-    Redirect::to(url.as_str()).into_response()
+    let mut response = Redirect::to(url.as_str()).into_response();
+    let cookie = external_state_cookie(
+        &settings,
+        &state_value,
+        OIDC_STATE_TTL_SECONDS,
+    );
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        response.headers_mut().append(header::SET_COOKIE, value);
+    }
+    response
 }
 
 #[derive(Debug, Deserialize)]
@@ -947,6 +971,7 @@ struct OidcCallbackQuery {
 
 async fn external_oidc_callback(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(query): Query<OidcCallbackQuery>,
 ) -> Response {
     let Ok(settings) = load_enabled_settings(&state).await else {
@@ -959,6 +984,13 @@ async fn external_oidc_callback(
     let (Some(code), Some(state_value)) = (query.code, query.state) else {
         return text_response(StatusCode::BAD_REQUEST, "Missing code or state");
     };
+    let Some(cookie_state) = cookie_value(&headers, EXTERNAL_STATE_COOKIE)
+    else {
+        return text_response(StatusCode::BAD_REQUEST, "Missing login state cookie");
+    };
+    if cookie_state != state_value {
+        return text_response(StatusCode::BAD_REQUEST, "Login state does not match");
+    }
     let row = match visitor_auth_state::Entity::find_by_id(state_value.clone())
         .one(&state.db)
         .await
@@ -1403,7 +1435,13 @@ async fn token(
     } else {
         (form.client_id.clone(), form.client_secret.clone())
     };
-    if client_id != settings.client_id || client_secret != settings.client_secret {
+    let valid_client_id = client_id.as_bytes() == settings.client_id.as_bytes();
+    let valid_secret = verify_slices_are_equal(
+        client_secret.as_bytes(),
+        settings.client_secret.as_bytes(),
+    )
+    .is_ok();
+    if !valid_client_id || !valid_secret {
         return text_response(StatusCode::UNAUTHORIZED, "Invalid client credentials");
     }
     let code_hash = sha256_hex(&form.code);

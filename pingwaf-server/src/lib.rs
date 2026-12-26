@@ -337,8 +337,10 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
             Ok(listener) => {
                 let router = api::unified_auth::portal_router()
                     .with_state(state.clone());
+                let service = router
+                    .into_make_service_with_connect_info::<SocketAddr>();
                 tokio::spawn(async move {
-                    if let Err(err) = axum::serve(listener, router).await {
+                    if let Err(err) = axum::serve(listener, service).await {
                         tracing::error!(error = %err, "unified auth portal error");
                     }
                 });

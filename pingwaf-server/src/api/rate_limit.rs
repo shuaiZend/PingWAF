@@ -135,21 +135,25 @@ fn bucket_for(
         (_, "/mcp") => Some(("mcp", MCP)),
         ("POST", "/auth/login")
         | ("POST", "/auth/passkey/login/begin")
-        | ("POST", "/auth/passkey/login/finish") => Some(("login", LOGIN)),
+        | ("POST", "/auth/passkey/login/finish")
+        | ("POST", "/login") => Some(("login", LOGIN)),
         ("POST", "/auth/register") => Some(("register", REGISTER)),
         ("POST", "/auth/refresh") => Some(("refresh", REFRESH)),
         ("GET", path)
-            if path.starts_with("/auth/oidc/") && path.ends_with("/start") =>
+            if (path.starts_with("/auth/oidc/")
+                || path.starts_with("/login/oidc/"))
+                && path.ends_with("/start") =>
         {
             Some(("oidc_start", OIDC_START))
         },
         ("GET", path)
-            if path.starts_with("/auth/oidc/")
+            if (path.starts_with("/auth/oidc/")
+                || path.starts_with("/login/oidc/"))
                 && path.ends_with("/callback") =>
         {
             Some(("oidc_callback", OIDC_CALLBACK))
         },
-        ("POST", "/auth/oidc/exchange") => {
+        ("POST", "/auth/oidc/exchange") | ("POST", "/oauth2/token") => {
             Some(("oidc_exchange", OIDC_EXCHANGE))
         },
         ("POST", path)
