@@ -229,6 +229,8 @@ struct PortalSession {
     kind: String,
     visitor_id: Option<Uuid>,
     token_version: Option<i64>,
+    #[serde(default)]
+    provider_id: Option<Uuid>,
     sub: String,
     email: String,
     name: String,
@@ -990,7 +992,7 @@ fn safe_next(raw: Option<&str>) -> String {
         || value.starts_with("//")
         || value.contains('\\')
         || value.to_ascii_lowercase().contains("%5c")
-        || value.bytes().any(|byte| byte.is_ascii_control())
+        || value.bytes().any(|byte| !(0x21..=0x7e).contains(&byte))
         || is_auth_portal_path(value)
     {
         return "/".to_string();
@@ -1167,7 +1169,7 @@ async fn login_page(
         );
     };
     let next = safe_next(query.get("next").map(String::as_str));
-    if let Ok(Some(session)) = load_session(&state, &settings, &headers).await {
+    if let Ok(Some(_)) = load_session(&state, &settings, &headers).await {
         return Redirect::to(&next).into_response();
     }
     let (csrf_token, set_csrf_cookie) = match portal_csrf_token(&headers) {
@@ -1291,6 +1293,7 @@ async fn login_post(
         kind: "local".to_string(),
         visitor_id: Some(visitor.id),
         token_version: Some(visitor.token_version),
+        provider_id: None,
         sub: subject,
         email: visitor.email.clone(),
         name: visitor.name.clone(),
@@ -1807,6 +1810,7 @@ async fn external_oidc_callback(
         kind: "oidc".to_string(),
         visitor_id: None,
         token_version: None,
+        provider_id: Some(provider.id),
         sub: sub.clone(),
         email,
         name,
@@ -2190,7 +2194,10 @@ async fn authorize(
             .insert("email".to_string(), Value::String(visitor.email.clone()));
         raw_claims
             .insert("name".to_string(), Value::String(visitor.name.clone()));
-    } else {
+    } else if session.kind == "oidc" {
+        if session.provider_id != settings.provider_id {
+            return text_response(StatusCode::UNAUTHORIZED, "Session expired");
+        }
         raw_claims = session.claims.clone();
         if !raw_claims.contains_key("sub")
             || raw_claims
@@ -2202,6 +2209,8 @@ async fn authorize(
             raw_claims
                 .insert("sub".to_string(), Value::String(session.sub.clone()));
         }
+    } else {
+        return text_response(StatusCode::UNAUTHORIZED, "Invalid session");
     }
     let claims = filter_claims(&raw_claims, &scopes, &extra_claims);
     if !claims.contains_key("sub") {
@@ -2662,6 +2671,22 @@ mod tests {
         assert_eq!(safe_next(Some("/login")), "/");
         assert_eq!(safe_next(Some("/login?next=/x")), "/");
         assert_eq!(safe_next(Some("/logout")), "/");
+    }
+
+    #[test]
+    fn external_idp_endpoints_require_https_or_loopback_http() {
+        let mut discovery = oidc::Discovery {
+            issuer: "http://127.0.0.1:18082".to_string(),
+            authorization_endpoint: "http://127.0.0.1:18082/authorize".into(),
+            token_endpoint: "http://127.0.0.1:18082/token".into(),
+            jwks_uri: "http://127.0.0.1:18082/jwks".into(),
+            end_session_endpoint: None,
+        };
+        assert!(validate_portal_idp_endpoints(&discovery).is_ok());
+        discovery.token_endpoint = "http://idp.example/token".into();
+        assert!(validate_portal_idp_endpoints(&discovery).is_err());
+        discovery.token_endpoint = "https://idp.example/token".into();
+        assert!(validate_portal_idp_endpoints(&discovery).is_ok());
     }
 
     #[test]
