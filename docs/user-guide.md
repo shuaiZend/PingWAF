@@ -1300,11 +1300,49 @@ authentication**:
 5. Password sign-in uses deployment visitor accounts: create them and grant
    each visitor access to the target sites. Disabled accounts and revoked site
    grants are refused on the next login/authorization.
+6. **Reverse proxy and rate-limit trust.** The portal listener is loopback-only
+   and derives the client address from `X-Real-IP` first, otherwise the
+   right-most `X-Forwarded-For` hop, and falls back to the TCP peer when those
+   headers are missing or malformed. The fronting proxy **must overwrite**
+   these headers from the connection address and never pass client-supplied
+   values through. If the portal domain is served by PingWAF itself, set that
+   site's `forwarded_headers` to `replace` (or `off`) and configure its trusted
+   proxy header/ranges so the data plane writes the resolved client IP;
+   otherwise an attacker can rotate forged headers to evade portal rate
+   limits. Example Nginx frontend:
+
+   ```nginx
+   server {
+     listen 443 ssl http2;
+     server_name sso.pingwaf.local;
+     # ssl_certificate / ssl_certificate_key ...
+     location / {
+       proxy_pass http://127.0.0.1:18080; # PingWAF data-plane site for the portal
+       proxy_set_header Host $host;
+       proxy_set_header X-Real-IP $remote_addr;         # overwrite; never forward client input
+       proxy_set_header X-Forwarded-For $remote_addr;   # overwrite, or append on a trusted chain
+       proxy_set_header X-Forwarded-Proto https;
+       proxy_set_header X-Forwarded-Host $host;
+     }
+   }
+   ```
+
+   Without valid trusted proxy headers the portal uses the loopback peer and all
+   such requests share one rate-limit bucket. The portal's own rate limits only
+   supplement, not replace, coarse login throttling at the ingress.
 
 Unified authentication cannot be disabled while sites still reference its
 built-in provider; switch or disable their OIDC gate first. Config versions and
 encrypted backups intentionally omit the portal settings and key material, so
-re-save the portal configuration after restoring such a backup. Disabling a login method revokes existing portal sessions of that type; switching the external provider, changing its issuer, or changing the portal origin also invalidates affected sessions, and external subjects are scoped by both provider id and normalized issuer.
+re-save the portal configuration after restoring such a backup. Disabling a
+login method revokes existing portal sessions of that type; switching the
+external provider, changing its issuer, or changing the portal origin also
+invalidates affected sessions, and external subjects are scoped by both
+provider id and normalized issuer. Over HTTPS, portal session/CSRF/external
+OIDC state cookies use the `__Host-` prefix (`Secure`, `Path=/`, no `Domain`)
+and duplicate same-name cookies are refused. Authorization codes are
+short-lived, revalidate the visitor grant and site OIDC configuration before
+token signing, and are consumed atomically only after the token is prepared.
 
 ### Console OIDC (administrators)
 

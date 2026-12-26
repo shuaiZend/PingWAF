@@ -3,9 +3,16 @@
 //! Login, registration, token refresh and password change are the surfaces
 //! where a caller with no credentials can make the server spend a bcrypt
 //! hash per request; left unbounded they are the cheapest way to exhaust its
-//! CPU. Counts live in process memory and are keyed by the real TCP peer
-//! address, never by forwarding headers, so the limit cannot be dodged by
-//! spoofing `X-Forwarded-For`.
+//! CPU. Counts live in process memory. Console endpoints key on the real TCP
+//! peer address, never on forwarding headers, so their limit cannot be dodged
+//! by spoofing `X-Forwarded-For`.
+//!
+//! The unified-auth portal is the one deliberate exception: its listener is
+//! loopback-only and always sits behind a local reverse proxy (Nginx or a
+//! PingWAF site), so every request arrives from a loopback peer. The portal
+//! trusts `X-Real-IP` (then the right-most `X-Forwarded-For` hop) only from a
+//! loopback peer; that proxy MUST overwrite these headers rather than pass
+//! client-supplied values through, as documented in the user guide.
 //!
 //! The table is capped; entries expire with their own bucket's window, and
 //! when the cap is hit anyway the endpoints fail closed (429) rather than
@@ -286,8 +293,10 @@ fn portal_bucket_for(
 }
 
 /// Client address for the portal, which always sits behind a local reverse
-/// proxy. Real clients arrive as loopback peers, so trust the proxy headers
-/// only for loopback peers and fall back to the peer address otherwise.
+/// proxy. Real clients arrive as loopback peers, so trust proxy headers only
+/// from loopback peers. `X-Forwarded-For` takes only the right-most hop (the
+/// one appended by the closest trusted proxy); a malformed tail falls back to
+/// the loopback peer instead of scanning earlier, client-influenced entries.
 fn portal_client_ip(request: &Request) -> Option<IpAddr> {
     let peer = peer_addr(request).map(|addr| addr.ip());
     match peer {
@@ -300,19 +309,14 @@ fn portal_client_ip(request: &Request) -> Option<IpAddr> {
             {
                 return Some(value);
             }
-            if let Some(value) = request
+            if let Some(last) = request
                 .headers()
                 .get("x-forwarded-for")
                 .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.rsplit(',').next())
+                .and_then(|value| value.trim().parse::<IpAddr>().ok())
             {
-                if let Some(ip) = value
-                    .split(',')
-                    .rev()
-                    .map(str::trim)
-                    .find_map(|part| part.parse::<IpAddr>().ok())
-                {
-                    return Some(ip);
-                }
+                return Some(last);
             }
             Some(ip)
         },
@@ -518,6 +522,19 @@ mod tests {
             "198.51.100.1, 203.0.113.2".parse().unwrap(),
         );
         assert_eq!(portal_client_ip(&chain), Some(ip("203.0.113.2")));
+
+        // A malformed right-most hop must not make us trust an earlier,
+        // client-controlled entry.
+        let mut malformed_tail =
+            request(axum::http::Method::POST, "/login", "127.0.0.1");
+        malformed_tail.headers_mut().insert(
+            axum::http::HeaderName::from_static("x-forwarded-for"),
+            "198.51.100.1, not-an-address".parse().unwrap(),
+        );
+        assert_eq!(
+            portal_client_ip(&malformed_tail),
+            Some(ip("127.0.0.1"))
+        );
     }
 
     #[test]

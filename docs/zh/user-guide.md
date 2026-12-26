@@ -286,8 +286,27 @@ agent 进程自身的 RSS，区别于整机内存；旧版 agent 不上报该字
 3. 外部 OIDC 身份源只需要登记门户的回调地址 `<门户域名>/login/oidc/callback`。
 4. 之后在业务站点的 OIDC 配置中选择内置的 **PingWAF Unified Auth** 提供方，所有应用复用同一个认证页面和外部回调地址。业务站点回调地址必须使用 HTTPS（仅回环开发允许 HTTP）；若 TLS 在 Nginx/负载均衡终止、使用非默认端口或反向代理改写了 Host，请在站点 OIDC 配置中显式填写 `redirect_url`。
 5. 使用账号密码登录时，先在 **访客账号** 中创建账号并在站点授权中授权给目标业务站点；禁用账号或撤销授权会在下一次登录/授权时被拒绝。
+6. **反向代理与限流信任边界。** 门户只监听回环地址，客户端地址优先取 `X-Real-IP`，否则取 `X-Forwarded-For` 最右侧一跳；两个头缺失或格式非法时退回 TCP peer。前置反向代理**必须用连接真实地址覆盖**这些头，禁止透传客户端输入。如果门户域名由 PingWAF 自身的数据面站点承载，请把该站点的 `forwarded_headers` 设为 `replace`（或 `off`），并正确配置受信代理范围/请求头，让数据面写入解析后的客户端 IP；否则攻击者可能轮换伪造请求头绕过门户限流。Nginx 示例：
 
-仍有关联站点引用内置提供方时不能关闭统一认证，需先切换或关闭这些站点的 OIDC 认证。配置版本/加密备份不包含统一认证设置（含主密钥和签名私钥），恢复后请重新保存统一认证配置。 关闭某种登录方式（如 `both` 切到 `local`）会同时撤销该方式已建立的会话；更换外部 OIDC Provider、修改其 issuer 或修改门户域名也会撤销旧的 OIDC/门户会话，且外部用户 `sub` 绑定 Provider ID 与规范化 issuer。
+   ```nginx
+   server {
+     listen 443 ssl http2;
+     server_name sso.pingwaf.local;
+     # ssl_certificate / ssl_certificate_key ...
+     location / {
+       proxy_pass http://127.0.0.1:18080; # PingWAF 数据面中指向门户内部的站点
+       proxy_set_header Host $host;
+       proxy_set_header X-Real-IP $remote_addr;         # 必须覆盖，禁止透传客户端输入
+       proxy_set_header X-Forwarded-For $remote_addr;   # 直接覆盖，或在可信代理链上追加
+       proxy_set_header X-Forwarded-Proto https;
+       proxy_set_header X-Forwarded-Host $host;
+     }
+   }
+   ```
+
+   没有有效可信代理头时门户限流会使用回环 peer 地址，所有此类请求共享同一限流桶；门户限流只作为入口限流的补充，不能替代粗粒度登录限流。
+
+仍有关联站点引用内置提供方时不能关闭统一认证，需先切换或关闭这些站点的 OIDC 认证。配置版本/加密备份不包含统一认证设置（含主密钥和签名私钥），恢复后请重新保存统一认证配置。关闭某种登录方式（如 `both` 切到 `local`）会同时撤销该方式已建立的会话；更换外部 OIDC Provider、修改其 issuer 或修改门户域名也会撤销旧的 OIDC/门户会话，且外部用户 `sub` 绑定 Provider ID 与规范化 issuer。HTTPS 下门户 Session/CSRF/外部 OIDC state Cookie 使用 `__Host-` 前缀（`Secure`、`Path=/`、不设 `Domain`），重复同名 Cookie 会失败关闭。授权码有效期很短，兑换前会重新校验访客授权和站点 OIDC 配置，并在 Token 准备完成后再原子消费。
 
 认证按域拆分，旧 `/account` 页面会自动跳转：
 
