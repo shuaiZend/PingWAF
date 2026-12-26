@@ -25,8 +25,8 @@ use ring::hmac;
 use ring::rand::SystemRandom;
 use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait,
-    QueryFilter, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection,
+    EntityTrait, QueryFilter, Set, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -59,6 +59,7 @@ pub const PORTAL_CLIENT_ID: &str = "managed-per-site";
 pub const SESSION_COOKIE: &str = "pingwaf_sso_session";
 const EXTERNAL_STATE_COOKIE: &str = "pingwaf_sso_oidc_state";
 const CSRF_COOKIE: &str = "pingwaf_sso_csrf";
+const SECURE_COOKIE_PREFIX: &str = "__Host-";
 const CSRF_MAX_AGE_SECONDS: i64 = 12 * 3600;
 const SESSION_TTL_SECONDS: i64 = 12 * 3600;
 const OIDC_STATE_TTL_SECONDS: i64 = 600;
@@ -151,13 +152,37 @@ fn filter_claims(
     filtered
 }
 
-fn external_state_cookie_name(state: &str) -> String {
+fn cookie_prefix(settings: &PortalSettings) -> &'static str {
+    if settings.secure_cookie() {
+        SECURE_COOKIE_PREFIX
+    } else {
+        ""
+    }
+}
+
+fn session_cookie_name(settings: &PortalSettings) -> String {
+    format!("{}{}", cookie_prefix(settings), SESSION_COOKIE)
+}
+
+fn csrf_cookie_name(settings: &PortalSettings) -> String {
+    format!("{}{}", cookie_prefix(settings), CSRF_COOKIE)
+}
+
+fn external_state_cookie_name(
+    state: &str,
+    settings: &PortalSettings,
+) -> String {
     let tag: String = state
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .take(8)
         .collect();
-    format!("{EXTERNAL_STATE_COOKIE}_{tag}")
+    format!(
+        "{}{}_{}",
+        cookie_prefix(settings),
+        EXTERNAL_STATE_COOKIE,
+        tag
+    )
 }
 
 /// Persisted portal configuration. Secrets and key material never leave the
@@ -231,6 +256,8 @@ struct PortalSession {
     token_version: Option<i64>,
     #[serde(default)]
     provider_id: Option<Uuid>,
+    #[serde(default)]
+    provider_issuer: Option<String>,
     sub: String,
     email: String,
     name: String,
@@ -384,6 +411,7 @@ async fn update_settings(
     Json(payload): Json<UpdateUnifiedAuthRequest>,
 ) -> Result<Json<UnifiedAuthView>, ApiError> {
     let mut settings = load_settings_or_default(&state).await?;
+    let previous_settings = settings.clone();
     let was_enabled = settings.enabled;
 
     if let Some(domain) = payload.domain {
@@ -443,29 +471,7 @@ async fn update_settings(
                     "the selected OIDC provider is disabled".to_string(),
                 ));
             }
-            let issuer_url =
-                url::Url::parse(&provider.issuer).map_err(|_| {
-                    ApiError::BadRequest(
-                        "the selected OIDC provider issuer is invalid"
-                            .to_string(),
-                    )
-                })?;
-            if !issuer_url.username().is_empty()
-                || issuer_url.password().is_some()
-            {
-                return Err(ApiError::BadRequest(
-                    "the selected OIDC provider issuer must not include credentials"
-                        .to_string(),
-                ));
-            }
-            if issuer_url.scheme() == "http"
-                && !issuer_url.host_str().map(is_loopback_host).unwrap_or(false)
-            {
-                return Err(ApiError::BadRequest(
-                    "the selected OIDC provider issuer must use HTTPS (HTTP is only allowed for localhost)"
-                        .to_string(),
-                ));
-            }
+            validate_external_idp_issuer(&provider.issuer)?;
         }
     }
 
@@ -480,24 +486,56 @@ async fn update_settings(
         }
     }
     ensure_builtin_provider_name_available(&state).await?;
+    // Bind the listener before touching the database so a port conflict leaves
+    // the stored configuration untouched. The settings row and the generated
+    // built-in provider are written in one transaction, so a partial save (or
+    // keeping sessions from a disabled login mode) is impossible.
     let mut started_portal = false;
     if settings.enabled {
-        started_portal =
-            state.unified_auth.ensure_started(&state).await.map_err(
-                |message| {
-                    ApiError::Internal(format!(
-                        "could not start unified auth portal: {message}"
-                    ))
-                },
-            )?;
+        started_portal = state
+            .unified_auth
+            .ensure_started(&state)
+            .await
+            .map_err(|message| {
+                ApiError::Internal(format!(
+                    "could not start unified auth portal: {message}"
+                ))
+            })?;
     }
-    if let Err(err) = save_settings(&state, &settings).await {
-        if started_portal {
-            state.unified_auth.stop().await;
-        }
-        return Err(err);
+    let txn = match state.db.begin().await {
+        Ok(txn) => txn,
+        Err(err) => {
+            if started_portal {
+                state.unified_auth.stop().await;
+            }
+            return Err(err.into());
+        },
+    };
+    let tx_result = async {
+        save_settings(&txn, &settings).await?;
+        upsert_builtin_provider(&txn, &settings).await?;
+        revoke_disallowed_sessions(&txn, &previous_settings, &settings)
+            .await?;
+        Ok::<(), ApiError>(())
     }
-    upsert_builtin_provider(&state, &settings).await?;
+    .await;
+    match tx_result {
+        Ok(()) => {
+            if let Err(err) = txn.commit().await {
+                if started_portal {
+                    state.unified_auth.stop().await;
+                }
+                return Err(err.into());
+            }
+        },
+        Err(err) => {
+            let _ = txn.rollback().await;
+            if started_portal {
+                state.unified_auth.stop().await;
+            }
+            return Err(err);
+        },
+    }
     if !settings.enabled {
         state.unified_auth.stop().await;
     }
@@ -535,6 +573,48 @@ fn view_of(settings: &PortalSettings) -> UnifiedAuthView {
         oidc_login_enabled,
         internal_upstream: format!("http://{}", portal_upstream()),
     }
+}
+
+/// Validates an external IdP issuer used by the portal: absolute http(s), no
+/// credentials, no query/fragment, and HTTPS unless the host is loopback.
+pub(crate) fn validate_external_idp_issuer(
+    raw: &str,
+) -> Result<(), ApiError> {
+    let issuer = raw.trim();
+    let url = url::Url::parse(issuer).map_err(|_| {
+        ApiError::BadRequest(
+            "the selected OIDC provider issuer is invalid".to_string(),
+        )
+    })?;
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return Err(ApiError::BadRequest(
+            "the selected OIDC provider issuer must use http or https"
+                .to_string(),
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ApiError::BadRequest(
+            "the selected OIDC provider issuer must not include credentials"
+                .to_string(),
+        ));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(ApiError::BadRequest(
+            "the selected OIDC provider issuer must not include a query or fragment"
+                .to_string(),
+        ));
+    }
+    if url.scheme() == "http"
+        && !url
+            .host_str()
+            .is_some_and(is_loopback_host)
+    {
+        return Err(ApiError::BadRequest(
+            "the selected OIDC provider issuer must use HTTPS (HTTP is only allowed for localhost)"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn normalize_public_url(raw: &str) -> Result<String, ApiError> {
@@ -869,42 +949,42 @@ async fn load_enabled_settings(
     Ok(settings)
 }
 
-async fn save_settings(
-    state: &AppState,
+async fn save_settings<C: ConnectionTrait>(
+    db: &C,
     settings: &PortalSettings,
 ) -> Result<(), ApiError> {
     let value =
         serde_json::to_string(settings).map_err(ApiError::internal_generic)?;
     let now = Utc::now();
     let existing = instance_setting::Entity::find_by_id(SETTINGS_KEY)
-        .one(&state.db)
+        .one(db)
         .await?;
     if let Some(row) = existing {
         let mut active: instance_setting::ActiveModel = row.into();
         active.value = Set(value);
         active.updated_at = Set(now);
-        active.update(&state.db).await?;
+        active.update(db).await?;
     } else {
         instance_setting::ActiveModel {
             key: Set(SETTINGS_KEY.to_string()),
             value: Set(value),
             updated_at: Set(now),
         }
-        .insert(&state.db)
+        .insert(db)
         .await?;
     }
     Ok(())
 }
 
-async fn upsert_builtin_provider(
-    state: &AppState,
+async fn upsert_builtin_provider<C: ConnectionTrait>(
+    db: &C,
     settings: &PortalSettings,
 ) -> Result<(), ApiError> {
     let now = Utc::now();
     let issuer = settings.issuer();
     let scopes = serde_json::json!(["openid", "profile", "email"]);
     let existing = oidc_provider::Entity::find_by_id(*BUILTIN_PROVIDER_ID)
-        .one(&state.db)
+        .one(db)
         .await?;
     if let Some(row) = existing {
         let mut active: oidc_provider::ActiveModel = row.into();
@@ -915,7 +995,7 @@ async fn upsert_builtin_provider(
         active.client_secret = Set(String::new());
         active.scopes = Set(scopes);
         active.updated_at = Set(now);
-        active.update(&state.db).await?;
+        active.update(db).await?;
     } else {
         oidc_provider::ActiveModel {
             id: Set(*BUILTIN_PROVIDER_ID),
@@ -928,8 +1008,91 @@ async fn upsert_builtin_provider(
             created_at: Set(now),
             updated_at: Set(now),
         }
-        .insert(&state.db)
+        .insert(db)
         .await?;
+    }
+    Ok(())
+}
+
+/// Deletes portal sessions whose login method is no longer allowed and
+/// cancels pending external OIDC logins when OIDC is disabled. Runs in the
+/// same transaction as the settings write.
+async fn revoke_disallowed_sessions<C: ConnectionTrait>(
+    db: &C,
+    previous: &PortalSettings,
+    settings: &PortalSettings,
+) -> Result<(), ApiError> {
+    let allow_local = settings.enabled && settings.allows_local();
+    let allow_oidc = settings.enabled && settings.allows_oidc();
+    let provider_changed = previous.provider_id != settings.provider_id;
+    let issuer_changed = previous.issuer() != settings.issuer();
+    let rows = visitor_auth_state::Entity::find()
+        .filter(visitor_auth_state::Column::Kind.eq(STATE_KIND_SESSION))
+        .all(db)
+        .await?;
+    let mut revoke_ids = Vec::new();
+    for row in rows {
+        let kind = row
+            .payload
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let allowed = match kind {
+            "local" => allow_local && !issuer_changed,
+            "oidc" => allow_oidc && !issuer_changed && !provider_changed,
+            _ => false,
+        };
+        if !allowed {
+            revoke_ids.push(row.id);
+        }
+    }
+    if !revoke_ids.is_empty() {
+        visitor_auth_state::Entity::delete_many()
+            .filter(visitor_auth_state::Column::Id.is_in(revoke_ids))
+            .exec(db)
+            .await?;
+    }
+    if !allow_oidc || issuer_changed || provider_changed {
+        visitor_auth_state::Entity::delete_many()
+            .filter(
+                visitor_auth_state::Column::Kind
+                    .eq(STATE_KIND_OIDC_STATE),
+            )
+            .exec(db)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Deletes sessions and pending logins bound to a provider whose issuer is
+/// changing, so an old subject can never silently map to a new issuer.
+pub(crate) async fn revoke_provider_sessions(
+    db: &DatabaseConnection,
+    provider_id: Uuid,
+) -> Result<(), ApiError> {
+    let target = provider_id.to_string();
+    for state_kind in [STATE_KIND_SESSION, STATE_KIND_OIDC_STATE] {
+        let rows = visitor_auth_state::Entity::find()
+            .filter(visitor_auth_state::Column::Kind.eq(state_kind))
+            .all(db)
+            .await?;
+        let mut revoke_ids = Vec::new();
+        for row in rows {
+            let matches = row
+                .payload
+                .get("provider_id")
+                .and_then(Value::as_str)
+                .is_some_and(|value| value == target);
+            if matches {
+                revoke_ids.push(row.id);
+            }
+        }
+        if !revoke_ids.is_empty() {
+            visitor_auth_state::Entity::delete_many()
+                .filter(visitor_auth_state::Column::Id.is_in(revoke_ids))
+                .exec(db)
+                .await?;
+        }
     }
     Ok(())
 }
@@ -1019,13 +1182,14 @@ fn valid_csrf_cookie_value(value: &str) -> bool {
 }
 
 fn csrf_cookie(settings: &PortalSettings, value: &str, max_age: i64) -> String {
+    let name = csrf_cookie_name(settings);
     let secure = if settings.secure_cookie() {
         "; Secure"
     } else {
         ""
     };
     format!(
-        "{CSRF_COOKIE}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"
+        "{name}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"
     )
 }
 
@@ -1050,9 +1214,13 @@ fn same_portal_origin(origin: &str, expected_issuer: &str) -> bool {
 /// Returns the browser's CSRF double-submit cookie value and the matching
 /// hidden form token. An existing well-formed cookie is reused so multiple
 /// login tabs keep working.
-fn portal_csrf_token(headers: &HeaderMap) -> Result<(String, bool), Response> {
-    if let Some(value) = cookie_value(headers, CSRF_COOKIE)
-        .filter(|value| valid_csrf_cookie_value(value))
+fn portal_csrf_token(
+    headers: &HeaderMap,
+    settings: &PortalSettings,
+) -> Result<(String, bool), Response> {
+    let name = csrf_cookie_name(settings);
+    if let Some(value) =
+        cookie_value(headers, &name).filter(|value| valid_csrf_cookie_value(value))
     {
         return Ok((value, false));
     }
@@ -1068,8 +1236,13 @@ fn portal_origin_ok(headers: &HeaderMap, settings: &PortalSettings) -> bool {
     same_portal_origin(origin, &settings.issuer())
 }
 
-fn portal_csrf_ok(headers: &HeaderMap, submitted: &str) -> bool {
-    let Some(cookie) = cookie_value(headers, CSRF_COOKIE)
+fn portal_csrf_ok(
+    headers: &HeaderMap,
+    settings: &PortalSettings,
+    submitted: &str,
+) -> bool {
+    let name = csrf_cookie_name(settings);
+    let Some(cookie) = cookie_value(headers, &name)
         .filter(|value| valid_csrf_cookie_value(value))
     else {
         return false;
@@ -1089,12 +1262,28 @@ fn set_csrf_cookie_on(
     }
 }
 
+/// Reads exactly one cookie of `name`. Duplicate occurrences (for example a
+/// parent-domain cookie shadowing the host-only one) fail closed.
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
-    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
-    raw.split(';')
-        .filter_map(|part| part.trim().split_once('='))
-        .find(|(key, _)| *key == name)
-        .map(|(_, value)| value.to_string())
+    let mut found: Option<String> = None;
+    for header in headers.get_all(header::COOKIE) {
+        let Ok(raw) = header.to_str() else {
+            return None;
+        };
+        for part in raw.split(';') {
+            let Some((key, value)) = part.trim().split_once('=') else {
+                continue;
+            };
+            if key.trim() != name {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some(value.trim().to_string());
+        }
+    }
+    found
 }
 
 fn session_cookie(
@@ -1102,13 +1291,14 @@ fn session_cookie(
     value: &str,
     max_age: i64,
 ) -> String {
+    let name = session_cookie_name(settings);
     let secure = if settings.secure_cookie() {
         "; Secure"
     } else {
         ""
     };
     format!(
-        "{SESSION_COOKIE}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"
+        "{name}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"
     )
 }
 
@@ -1124,7 +1314,7 @@ fn external_state_cookie(
         ""
     };
     format!(
-        "{name}={value}; Path=/login/oidc/callback; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"
+        "{name}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"
     )
 }
 
@@ -1143,10 +1333,11 @@ async fn root_page(
         );
     };
     if let Ok(Some(session)) = load_session(&state, &settings, &headers).await {
-        let (csrf_token, new_cookie) = match portal_csrf_token(&headers) {
-            Ok(value) => value,
-            Err(response) => return response,
-        };
+        let (csrf_token, new_cookie) =
+            match portal_csrf_token(&headers, &settings) {
+                Ok(value) => value,
+                Err(response) => return response,
+            };
         let mut response = render_portal_home(&session, &csrf_token);
         if new_cookie {
             set_csrf_cookie_on(&mut response, &settings, &csrf_token);
@@ -1171,10 +1362,11 @@ async fn login_page(
     if let Ok(Some(_)) = load_session(&state, &settings, &headers).await {
         return Redirect::to(&next).into_response();
     }
-    let (csrf_token, set_csrf_cookie) = match portal_csrf_token(&headers) {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
+    let (csrf_token, set_csrf_cookie) =
+        match portal_csrf_token(&headers, &settings) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
     let mut response =
         render_login_page(&state, &settings, &next, "", &csrf_token)
             .await
@@ -1217,7 +1409,7 @@ async fn login_post(
     if !portal_origin_ok(&headers, &settings) {
         return text_response(StatusCode::FORBIDDEN, "Invalid request origin");
     }
-    if !portal_csrf_ok(&headers, &form.csrf_token) {
+    if !portal_csrf_ok(&headers, &settings, &form.csrf_token) {
         return text_response(StatusCode::FORBIDDEN, "Invalid request");
     }
     let next = safe_next(Some(&form.next));
@@ -1293,6 +1485,7 @@ async fn login_post(
         visitor_id: Some(visitor.id),
         token_version: Some(visitor.token_version),
         provider_id: None,
+        provider_issuer: None,
         sub: subject,
         email: visitor.email.clone(),
         name: visitor.name.clone(),
@@ -1430,11 +1623,13 @@ async fn logout(
 ) -> Response {
     let settings = load_settings_or_default(&state).await.unwrap_or_default();
     if !portal_origin_ok(&headers, &settings)
-        || !portal_csrf_ok(&headers, &form.csrf_token)
+        || !portal_csrf_ok(&headers, &settings, &form.csrf_token)
     {
         return text_response(StatusCode::FORBIDDEN, "Invalid request");
     }
-    if let Some(session_id) = cookie_value(&headers, SESSION_COOKIE) {
+    if let Some(session_id) =
+        cookie_value(&headers, &session_cookie_name(&settings))
+    {
         let _ = visitor_auth_state::Entity::delete_many()
             .filter(visitor_auth_state::Column::Id.eq(session_id))
             .filter(visitor_auth_state::Column::Kind.eq(STATE_KIND_SESSION))
@@ -1476,7 +1671,9 @@ async fn load_session(
     settings: &PortalSettings,
     headers: &HeaderMap,
 ) -> Result<Option<PortalSession>, ApiError> {
-    let Some(session_id) = cookie_value(headers, SESSION_COOKIE) else {
+    let Some(session_id) =
+        cookie_value(headers, &session_cookie_name(settings))
+    else {
         return Ok(None);
     };
     let row = visitor_auth_state::Entity::find_by_id(session_id)
@@ -1493,6 +1690,14 @@ async fn load_session(
     }
     let session: PortalSession = serde_json::from_value(row.payload)
         .map_err(ApiError::internal_generic)?;
+    let allowed = match session.kind.as_str() {
+        "local" => settings.allows_local(),
+        "oidc" => settings.allows_oidc(),
+        _ => false,
+    };
+    if !allowed {
+        return Ok(None);
+    }
     Ok(Some(session))
 }
 
@@ -1614,7 +1819,7 @@ async fn external_oidc_start(
             .append_pair("code_challenge_method", "S256");
     }
     let mut response = Redirect::to(url.as_str()).into_response();
-    let cookie_name = external_state_cookie_name(&state_value);
+    let cookie_name = external_state_cookie_name(&state_value, &settings);
     let cookie = external_state_cookie(
         &settings,
         &cookie_name,
@@ -1645,6 +1850,9 @@ async fn external_oidc_callback(
             "Unified auth is not enabled",
         );
     };
+    if !settings.allows_oidc() {
+        return text_response(StatusCode::FORBIDDEN, "OIDC login is disabled");
+    }
     if let Some(error) = query.error {
         tracing::warn!(%error, "unified auth external OIDC provider returned error");
         return Redirect::to("/login").into_response();
@@ -1652,7 +1860,7 @@ async fn external_oidc_callback(
     let (Some(code), Some(state_value)) = (query.code, query.state) else {
         return text_response(StatusCode::BAD_REQUEST, "Missing code or state");
     };
-    let cookie_name = external_state_cookie_name(&state_value);
+    let cookie_name = external_state_cookie_name(&state_value, &settings);
     let Some(cookie_state) = cookie_value(&headers, &cookie_name) else {
         return text_response(
             StatusCode::BAD_REQUEST,
@@ -1792,7 +2000,9 @@ async fn external_oidc_callback(
             "ID token has no subject",
         );
     }
-    let sub = format!("oidc:{}:{upstream_sub}", provider.id);
+    let provider_issuer = provider.issuer.trim_end_matches('/').to_string();
+    let issuer_key = URL_SAFE_NO_PAD.encode(provider_issuer.as_bytes());
+    let sub = format!("oidc:{}:{issuer_key}:{upstream_sub}", provider.id);
     let mut session_claims = claims_obj.clone();
     session_claims.insert("sub".to_string(), Value::String(sub.clone()));
     let email = claims_obj
@@ -1810,6 +2020,7 @@ async fn external_oidc_callback(
         visitor_id: None,
         token_version: None,
         provider_id: Some(provider.id),
+        provider_issuer: Some(provider_issuer),
         sub: sub.clone(),
         email,
         name,
@@ -2151,6 +2362,9 @@ async fn authorize(
     };
     let mut raw_claims = Map::new();
     if session.kind == "local" {
+        if !settings.allows_local() {
+            return text_response(StatusCode::UNAUTHORIZED, "Session expired");
+        }
         let Some(visitor_id) = session.visitor_id else {
             return text_response(StatusCode::UNAUTHORIZED, "Invalid session");
         };
@@ -2194,7 +2408,27 @@ async fn authorize(
         raw_claims
             .insert("name".to_string(), Value::String(visitor.name.clone()));
     } else if session.kind == "oidc" {
-        if session.provider_id != settings.provider_id {
+        if !settings.allows_oidc()
+            || session.provider_id != settings.provider_id
+        {
+            return text_response(StatusCode::UNAUTHORIZED, "Session expired");
+        }
+        let Some(provider_id) = settings.provider_id else {
+            return text_response(StatusCode::UNAUTHORIZED, "Session expired");
+        };
+        let provider = match oidc_provider::Entity::find_by_id(provider_id)
+            .one(&state.db)
+            .await
+        {
+            Ok(Some(provider)) if provider.enabled => provider,
+            _ => return text_response(StatusCode::UNAUTHORIZED, "Session expired"),
+        };
+        let current_issuer =
+            provider.issuer.trim_end_matches('/').to_string();
+        if session.provider_id != Some(provider.id)
+            || session.provider_issuer.as_deref()
+                != Some(current_issuer.as_str())
+        {
             return text_response(StatusCode::UNAUTHORIZED, "Session expired");
         }
         raw_claims = session.claims.clone();
@@ -2574,15 +2808,97 @@ mod tests {
             "https://sso.pingwaf.local"
         ));
 
+        let settings = PortalSettings {
+            public_url: "https://sso.pingwaf.local".into(),
+            auth_mode: "both".into(),
+            ..Default::default()
+        };
         let mut headers = HeaderMap::new();
         headers.insert(
             header::COOKIE,
-            HeaderValue::from_static("pingwaf_sso_csrf=csrf_ABC-123"),
+            HeaderValue::from_static(
+                "__Host-pingwaf_sso_csrf=csrf_ABC-123",
+            ),
         );
-        assert!(portal_csrf_ok(&headers, "csrf_ABC-123"));
-        assert!(!portal_csrf_ok(&headers, "wrong"));
-        assert!(!portal_csrf_ok(&headers, ""));
-        assert!(!portal_csrf_ok(&HeaderMap::new(), "csrf_ABC-123"));
+        assert!(portal_csrf_ok(&headers, &settings, "csrf_ABC-123"));
+        assert!(!portal_csrf_ok(&headers, &settings, "wrong"));
+        assert!(!portal_csrf_ok(&headers, &settings, ""));
+        assert!(!portal_csrf_ok(
+            &HeaderMap::new(),
+            &settings,
+            "csrf_ABC-123"
+        ));
+
+        let mut duplicated = HeaderMap::new();
+        duplicated.insert(
+            header::COOKIE,
+            HeaderValue::from_static(
+                "__Host-pingwaf_sso_csrf=victim; __Host-pingwaf_sso_csrf=attacker",
+            ),
+        );
+        assert!(!portal_csrf_ok(&duplicated, &settings, "attacker"));
+        assert!(cookie_value(
+            &duplicated,
+            "__Host-pingwaf_sso_csrf"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn secure_cookies_use_host_prefix_and_http_dev_does_not() {
+        let https = PortalSettings {
+            public_url: "https://sso.pingwaf.local".into(),
+            ..Default::default()
+        };
+        let cookie = session_cookie(&https, "abc", 60);
+        assert!(cookie.starts_with("__Host-pingwaf_sso_session=abc;"));
+        assert!(cookie.contains("Path=/;"));
+        assert!(cookie.contains("; Secure"));
+        assert!(!cookie.contains("Domain="));
+        let csrf = csrf_cookie(&https, "token", 60);
+        assert!(csrf.starts_with("__Host-pingwaf_sso_csrf=token;"));
+        assert!(csrf.contains("; Secure"));
+        let state_name =
+            external_state_cookie_name("abc12345-wxyz", &https);
+        assert_eq!(
+            state_name,
+            "__Host-pingwaf_sso_oidc_state_abc12345"
+        );
+        let state = external_state_cookie(&https, &state_name, "v", 60);
+        assert!(state.contains("Path=/;"));
+        assert!(state.contains("; Secure"));
+
+        let http = PortalSettings {
+            public_url: "http://127.0.0.1:9081".into(),
+            ..Default::default()
+        };
+        let cookie = session_cookie(&http, "abc", 60);
+        assert!(cookie.starts_with("pingwaf_sso_session=abc;"));
+        assert!(!cookie.contains("; Secure"));
+    }
+
+    #[test]
+    fn external_issuer_validation_rejects_unsafe_shapes() {
+        assert!(validate_external_idp_issuer(
+            "https://idp.example.com/realms/main"
+        )
+        .is_ok());
+        assert!(validate_external_idp_issuer("http://127.0.0.1:18082").is_ok());
+        assert!(
+            validate_external_idp_issuer("http://idp.example.com").is_err()
+        );
+        assert!(validate_external_idp_issuer(
+            "https://user:pass@idp.example.com"
+        )
+        .is_err());
+        assert!(validate_external_idp_issuer(
+            "https://idp.example.com/tenant?realm=x"
+        )
+        .is_err());
+        assert!(validate_external_idp_issuer(
+            "https://idp.example.com/tenant#frag"
+        )
+        .is_err());
     }
 
     #[test]
@@ -2649,9 +2965,14 @@ mod tests {
 
     #[test]
     fn state_cookies_are_distinct_per_login_transaction() {
-        let a = external_state_cookie_name("state-aaaa-1111");
-        let b = external_state_cookie_name("state-bbbb-2222");
+        let settings = PortalSettings {
+            public_url: "https://sso.pingwaf.local".into(),
+            ..Default::default()
+        };
+        let a = external_state_cookie_name("state-aaaa-1111", &settings);
+        let b = external_state_cookie_name("state-bbbb-2222", &settings);
         assert_ne!(a, b);
+        assert!(a.starts_with(SECURE_COOKIE_PREFIX));
         assert_ne!(a, EXTERNAL_STATE_COOKIE);
     }
 

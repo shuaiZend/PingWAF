@@ -267,19 +267,32 @@ pub fn validate_id_token_config(
     validation.set_issuer(&[config.issuer.trim_end_matches('/')]);
     validation.set_audience(&[config.client_id.as_str()]);
     validation.validate_nbf = true;
+    validation.set_required_spec_claims(&["exp", "iss", "aud", "iat"]);
     let token = decode::<Value>(id_token, &key, &validation)?;
     let claims = token.claims;
     let claim_nonce = claims.get("nonce").and_then(Value::as_str);
     if claim_nonce != Some(nonce) {
         return Err(OidcError("ID token nonce does not match".into()));
     }
-    // With multiple audiences the authorized party must name this client.
+    let iat = claims
+        .get("iat")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| OidcError("ID token has no valid iat".into()))?;
+    let now = chrono::Utc::now().timestamp();
+    if iat > now + validation.leeway {
+        return Err(OidcError("ID token iat is in the future".into()));
+    }
+    let azp = claims.get("azp");
+    if let Some(azp) = azp {
+        if azp.as_str() != Some(config.client_id.as_str()) {
+            return Err(OidcError("ID token azp does not match".into()));
+        }
+    }
+    // With multiple audiences the authorized party must be present and name
+    // this client.
     if let Some(aud) = claims.get("aud").and_then(Value::as_array) {
-        if aud.len() > 1 {
-            let azp = claims.get("azp").and_then(Value::as_str);
-            if azp != Some(config.client_id.as_str()) {
-                return Err(OidcError("ID token azp does not match".into()));
-            }
+        if aud.len() > 1 && azp.is_none() {
+            return Err(OidcError("ID token azp is required".into()));
         }
     }
     Ok(claims)
@@ -374,11 +387,15 @@ mod token_tests {
         .unwrap()
     }
 
-    fn token(nonce: &str, audience: &str) -> String {
+    fn token_with(
+        nonce: &str,
+        audience: serde_json::Value,
+        mutate: impl FnOnce(&mut Value),
+    ) -> String {
         let mut header = Header::new(Algorithm::RS256);
         header.kid = Some("test-key".into());
         let now = chrono::Utc::now().timestamp();
-        let claims = json!({
+        let mut claims = json!({
             "iss": "https://issuer.test",
             "aud": audience,
             "sub": "subject-1",
@@ -388,12 +405,17 @@ mod token_tests {
             "iat": now,
             "exp": now + 300
         });
+        mutate(&mut claims);
         encode(
             &header,
             &claims,
             &EncodingKey::from_rsa_pem(TEST_KEY.as_bytes()).unwrap(),
         )
         .unwrap()
+    }
+
+    fn token(nonce: &str, audience: &str) -> String {
+        token_with(nonce, json!(audience), |_| {})
     }
 
     #[test]
@@ -425,5 +447,84 @@ mod token_tests {
             "nonce-1"
         )
         .is_err());
+    }
+
+    #[test]
+    fn iat_is_required_and_not_in_the_future() {
+        let provider = provider();
+        let missing = token_with("nonce-1", json!("console-client"), |claims| {
+            claims.as_object_mut().unwrap().remove("iat");
+        });
+        assert!(validate_id_token(
+            &provider,
+            &jwks(),
+            &missing,
+            "nonce-1"
+        )
+        .is_err());
+        let future = token_with("nonce-1", json!("console-client"), |claims| {
+            claims["iat"] = json!(chrono::Utc::now().timestamp() + 3600);
+        });
+        assert!(validate_id_token(
+            &provider,
+            &jwks(),
+            &future,
+            "nonce-1"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn azp_is_checked_when_present_and_required_for_multiple_audiences() {
+        let provider = provider();
+        let wrong_azp =
+            token_with("nonce-1", json!("console-client"), |claims| {
+                claims["azp"] = json!("other-client");
+            });
+        assert!(validate_id_token(
+            &provider,
+            &jwks(),
+            &wrong_azp,
+            "nonce-1"
+        )
+        .is_err());
+        let correct_azp =
+            token_with("nonce-1", json!("console-client"), |claims| {
+                claims["azp"] = json!("console-client");
+            });
+        assert!(validate_id_token(
+            &provider,
+            &jwks(),
+            &correct_azp,
+            "nonce-1"
+        )
+        .is_ok());
+
+        let multiple_without_azp = token_with(
+            "nonce-1",
+            json!(["console-client", "other-client"]),
+            |_| {},
+        );
+        assert!(validate_id_token(
+            &provider,
+            &jwks(),
+            &multiple_without_azp,
+            "nonce-1"
+        )
+        .is_err());
+        let multiple_with_azp = token_with(
+            "nonce-1",
+            json!(["console-client", "other-client"]),
+            |claims| {
+                claims["azp"] = json!("console-client");
+            },
+        );
+        assert!(validate_id_token(
+            &provider,
+            &jwks(),
+            &multiple_with_azp,
+            "nonce-1"
+        )
+        .is_ok());
     }
 }

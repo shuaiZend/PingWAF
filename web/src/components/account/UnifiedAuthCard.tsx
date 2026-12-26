@@ -67,7 +67,9 @@ export function UnifiedAuthCard({ canWrite }: { canWrite: boolean }) {
   }
 
   const externalProviders = (providersQuery.data ?? []).filter(
-    (provider) => provider.id !== settings?.builtin_provider_id,
+    (provider) =>
+      provider.enabled &&
+      provider.id !== settings?.builtin_provider_id,
   )
 
   const save = useMutation({
@@ -207,7 +209,13 @@ export function UnifiedAuthCard({ canWrite }: { canWrite: boolean }) {
         <Button
           variant="primary"
           loading={save.isPending}
-          disabled={!canWrite || settingsQuery.isPending || blockedReason !== ''}
+          disabled={
+            !canWrite ||
+            settingsQuery.isPending ||
+            settingsQuery.isError ||
+            !settingsQuery.data ||
+            blockedReason !== ''
+          }
           onClick={() => save.mutate()}
         >
           {t('pages.siteAuth.unifiedSave')}
