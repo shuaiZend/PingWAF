@@ -266,9 +266,9 @@ pub fn portal_upstream() -> String {
 }
 
 fn parse_portal_socket(raw: &str) -> Result<SocketAddr, String> {
-    let socket: SocketAddr = raw
-        .parse()
-        .map_err(|err| format!("invalid unified auth portal address '{raw}': {err}"))?;
+    let socket: SocketAddr = raw.parse().map_err(|err| {
+        format!("invalid unified auth portal address '{raw}': {err}")
+    })?;
     if !socket.ip().is_loopback() {
         return Err(format!(
             "unified auth portal address must be loopback, got {socket}"
@@ -309,10 +309,9 @@ impl PortalRuntime {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .map_err(|err| format!("failed to bind {addr}: {err}"))?;
-        let router =
-            portal_router().with_state(state.clone());
-        let service =
-            router.into_make_service_with_connect_info::<crate::tls::ConnInfo>();
+        let router = portal_router().with_state(state.clone());
+        let service = router
+            .into_make_service_with_connect_info::<crate::tls::ConnInfo>();
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
             let result = axum::serve(listener, service)
@@ -481,15 +480,14 @@ async fn update_settings(
     ensure_builtin_provider_name_available(&state).await?;
     let mut started_portal = false;
     if settings.enabled {
-        started_portal = state
-            .unified_auth
-            .ensure_started(&state)
-            .await
-            .map_err(|message| {
-                ApiError::Internal(format!(
-                    "could not start unified auth portal: {message}"
-                ))
-            })?;
+        started_portal =
+            state.unified_auth.ensure_started(&state).await.map_err(
+                |message| {
+                    ApiError::Internal(format!(
+                        "could not start unified auth portal: {message}"
+                    ))
+                },
+            )?;
     }
     if let Err(err) = save_settings(&state, &settings).await {
         if started_portal {
@@ -517,10 +515,8 @@ fn view_of(settings: &PortalSettings) -> UnifiedAuthView {
     } else {
         settings.auth_mode.clone()
     };
-    let local_login_enabled =
-        matches!(auth_mode.as_str(), "local" | "both");
-    let oidc_login_enabled =
-        matches!(auth_mode.as_str(), "oidc" | "both");
+    let local_login_enabled = matches!(auth_mode.as_str(), "local" | "both");
+    let oidc_login_enabled = matches!(auth_mode.as_str(), "oidc" | "both");
     UnifiedAuthView {
         enabled: settings.enabled,
         domain: settings.public_url.clone(),
@@ -605,10 +601,7 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 fn host_matches_site_domain(pattern: &str, host: &str) -> bool {
-    let pattern = pattern
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    let pattern = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     if let Some(base) = pattern.strip_prefix("*.") {
         if base.is_empty() {
@@ -631,9 +624,7 @@ fn site_matches_host(row: &site::Model, host: &str) -> bool {
 fn redirect_uri_transport_ok(url: &url::Url) -> bool {
     match url.scheme() {
         "https" => url.host_str().is_some(),
-        "http" => url
-            .host_str()
-            .is_some_and(is_loopback_host),
+        "http" => url.host_str().is_some_and(is_loopback_host),
         _ => false,
     }
 }
@@ -1021,9 +1012,9 @@ fn safe_next(raw: Option<&str>) -> String {
 fn valid_csrf_cookie_value(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+        })
 }
 
 fn csrf_cookie(settings: &PortalSettings, value: &str, max_age: i64) -> String {
@@ -1151,11 +1142,10 @@ async fn root_page(
         );
     };
     if let Ok(Some(session)) = load_session(&state, &settings, &headers).await {
-        let (csrf_token, new_cookie) =
-            match portal_csrf_token(&headers) {
-                Ok(value) => value,
-                Err(response) => return response,
-            };
+        let (csrf_token, new_cookie) = match portal_csrf_token(&headers) {
+            Ok(value) => value,
+            Err(response) => return response,
+        };
         let mut response = render_portal_home(&session, &csrf_token);
         if new_cookie {
             set_csrf_cookie_on(&mut response, &settings, &csrf_token);
@@ -1396,10 +1386,7 @@ async fn render_login_page(
     )
 }
 
-fn render_portal_home(
-    session: &PortalSession,
-    csrf_token: &str,
-) -> Response {
+fn render_portal_home(session: &PortalSession, csrf_token: &str) -> Response {
     let name = if session.name.is_empty() {
         &session.email
     } else {
@@ -1448,9 +1435,7 @@ async fn logout(
     if let Some(session_id) = cookie_value(&headers, SESSION_COOKIE) {
         let _ = visitor_auth_state::Entity::delete_many()
             .filter(visitor_auth_state::Column::Id.eq(session_id))
-            .filter(
-                visitor_auth_state::Column::Kind.eq(STATE_KIND_SESSION),
-            )
+            .filter(visitor_auth_state::Column::Kind.eq(STATE_KIND_SESSION))
             .exec(&state.db)
             .await;
     }
@@ -2537,7 +2522,10 @@ mod tests {
 
     #[test]
     fn wildcard_site_domains_match_only_real_subdomains() {
-        assert!(host_matches_site_domain("*.example.com", "app1.example.com"));
+        assert!(host_matches_site_domain(
+            "*.example.com",
+            "app1.example.com"
+        ));
         assert!(host_matches_site_domain(
             "*.example.com",
             "APP1.Example.COM."
@@ -2548,7 +2536,10 @@ mod tests {
             "evil-example.com"
         ));
         assert!(!host_matches_site_domain("*.example.com", ".example.com"));
-        assert!(host_matches_site_domain("app.example.com", "app.example.com"));
+        assert!(host_matches_site_domain(
+            "app.example.com",
+            "app.example.com"
+        ));
         assert!(!host_matches_site_domain(
             "app.example.com",
             "other.example.com"

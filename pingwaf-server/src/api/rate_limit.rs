@@ -475,65 +475,44 @@ mod tests {
     #[test]
     fn portal_credential_endpoints_have_their_own_buckets() {
         assert_eq!(
-            portal_bucket_for(
-                &axum::http::Method::POST,
-                "/login"
-            )
-            .map(|(bucket, _)| bucket),
+            portal_bucket_for(&axum::http::Method::POST, "/login")
+                .map(|(bucket, _)| bucket),
             Some("sso_login")
         );
         assert_eq!(
-            portal_bucket_for(
-                &axum::http::Method::GET,
-                "/oauth2/authorize"
-            )
-            .map(|(bucket, _)| bucket),
+            portal_bucket_for(&axum::http::Method::GET, "/oauth2/authorize")
+                .map(|(bucket, _)| bucket),
             Some("sso_oidc_authorize")
         );
         assert_eq!(
-            portal_bucket_for(
-                &axum::http::Method::POST,
-                "/oauth2/token"
-            )
-            .map(|(bucket, _)| bucket),
+            portal_bucket_for(&axum::http::Method::POST, "/oauth2/token")
+                .map(|(bucket, _)| bucket),
             Some("sso_oidc_exchange")
         );
-        assert!(portal_bucket_for(
-            &axum::http::Method::GET,
-            "/oauth2/jwks"
-        )
-        .is_none());
+        assert!(portal_bucket_for(&axum::http::Method::GET, "/oauth2/jwks")
+            .is_none());
     }
 
     #[test]
     fn portal_client_ip_trusts_forwarding_headers_only_from_loopback() {
-        let mut loopback = request(
-            axum::http::Method::POST,
-            "/login",
-            "127.0.0.1",
-        );
+        let mut loopback =
+            request(axum::http::Method::POST, "/login", "127.0.0.1");
         loopback.headers_mut().insert(
             axum::http::HeaderName::from_static("x-real-ip"),
             "203.0.113.9".parse().unwrap(),
         );
         assert_eq!(portal_client_ip(&loopback), Some(ip("203.0.113.9")));
 
-        let mut remote = request(
-            axum::http::Method::POST,
-            "/login",
-            "10.0.0.5",
-        );
+        let mut remote =
+            request(axum::http::Method::POST, "/login", "10.0.0.5");
         remote.headers_mut().insert(
             axum::http::HeaderName::from_static("x-real-ip"),
             "203.0.113.9".parse().unwrap(),
         );
         assert_eq!(portal_client_ip(&remote), Some(ip("10.0.0.5")));
 
-        let mut chain = request(
-            axum::http::Method::POST,
-            "/login",
-            "127.0.0.1",
-        );
+        let mut chain =
+            request(axum::http::Method::POST, "/login", "127.0.0.1");
         chain.headers_mut().insert(
             axum::http::HeaderName::from_static("x-forwarded-for"),
             "198.51.100.1, 203.0.113.2".parse().unwrap(),

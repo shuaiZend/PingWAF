@@ -140,8 +140,7 @@ fn view_of(
     row: oidc_provider::Model,
     site_count: u64,
 ) -> Result<ProviderView, ApiError> {
-    let managed =
-        row.id == *crate::api::unified_auth::builtin_provider_id();
+    let managed = row.id == *crate::api::unified_auth::builtin_provider_id();
     Ok(ProviderView {
         id: row.id,
         name: row.name.clone(),
@@ -282,8 +281,7 @@ async fn update(
 
     if payload.enabled == Some(false)
         && crate::api::unified_auth::provider_is_active_external_idp(
-            &state.db,
-            id,
+            &state.db, id,
         )
         .await?
     {
@@ -367,8 +365,7 @@ async fn destroy(
     }
     let row = load(&state, id).await?;
 
-    if crate::api::unified_auth::provider_is_referenced(&state.db, id).await?
-    {
+    if crate::api::unified_auth::provider_is_referenced(&state.db, id).await? {
         return Err(ApiError::Conflict(
             "the unified auth portal still selects this provider as its external IdP; clear or change that selection first"
                 .to_string(),
