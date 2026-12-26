@@ -20,7 +20,6 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use chrono::{Duration, Utc};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
-use ring::constant_time::verify_slices_are_equal;
 use ring::hmac;
 use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
@@ -1703,6 +1702,17 @@ async fn authorize(
     }
     Redirect::to(redirect.as_str()).into_response()
 }
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left, right) in a.iter().zip(b.iter()) {
+        diff |= left ^ right;
+    }
+    diff == 0
+}
+
 fn sha256_hex(value: &str) -> String {
     Sha256::digest(value.as_bytes())
         .iter()
@@ -1772,11 +1782,10 @@ async fn token(
     let expected_secret =
         site_client_secret(&settings.client_secret, site_id);
     let valid_client_id = client_id == expected_client_id;
-    let valid_secret = verify_slices_are_equal(
+    let valid_secret = constant_time_eq(
         client_secret.as_bytes(),
         expected_secret.as_bytes(),
-    )
-    .is_ok();
+    );
     if !valid_client_id || !valid_secret {
         return text_response(StatusCode::UNAUTHORIZED, "Invalid client credentials");
     }
@@ -1791,12 +1800,10 @@ async fn token(
         return text_response(StatusCode::BAD_REQUEST, "Missing code_verifier");
     }
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(form.code_verifier.as_bytes()));
-    if !verify_slices_are_equal(
+    if !constant_time_eq(
         challenge.as_bytes(),
         payload.code_challenge.as_bytes(),
-    )
-    .is_ok()
-    {
+    ) {
         return text_response(StatusCode::BAD_REQUEST, "PKCE verification failed");
     }
     // Consume only after all client, redirect_uri and PKCE checks pass. The
