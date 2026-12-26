@@ -279,7 +279,8 @@ pub fn validate_id_token_config(
         .and_then(Value::as_i64)
         .ok_or_else(|| OidcError("ID token has no valid iat".into()))?;
     let now = chrono::Utc::now().timestamp();
-    if iat > now + validation.leeway {
+    let leeway = i64::try_from(validation.leeway).unwrap_or(60);
+    if iat > now + leeway {
         return Err(OidcError("ID token iat is in the future".into()));
     }
     let azp = claims.get("azp");
