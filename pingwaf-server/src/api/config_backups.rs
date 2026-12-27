@@ -432,6 +432,15 @@ async fn restore_backup(
             notify_config_changed(&state, site_id, Some(&current.email)).await;
         },
         VersionScope::Global | VersionScope::Deployment => {
+            if let Err(error) = state.unified_auth.reconcile(&state).await {
+                tracing::error!(
+                    error = %error,
+                    "restored configuration but unified auth portal reconcile failed"
+                );
+                post_warnings.push(format!(
+                    "unified auth portal reconcile failed: {error}"
+                ));
+            }
             notify_all_config_changed(&state, Some(&current.email)).await;
         },
     }

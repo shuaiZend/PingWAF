@@ -1824,8 +1824,16 @@ pub async fn build_rule_bundle_with_groups(
     let challenge = load_challenge_settings(db, site_row.id).await?;
     let waf_settings = load_waf_settings(db, site_row.id).await?;
     let basic_auth = load_basic_auth(db, site_row.id).await?;
-    let (oidc, oidc_provider_row) =
+    let (oidc, mut oidc_provider_row) =
         load_oidc_with_provider(db, site_row.id).await?;
+    if let Some(provider) = oidc_provider_row.as_mut() {
+        crate::api::unified_auth::configure_builtin_provider(
+            db,
+            site_row.id,
+            provider,
+        )
+        .await;
+    }
     let rewrites = load_rewrite_rules(db, site_row.id).await?;
     let err_pages = load_error_pages(db).await?;
     let certificates = load_certificates(db, site_row.id).await?;

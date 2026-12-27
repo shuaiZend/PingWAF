@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use sea_orm::DatabaseConnection;
 
 use crate::api::self_protection::SelfProtection;
+use crate::api::unified_auth::PortalRuntime;
 use crate::config::ServerConfig;
 use crate::es::ElasticsearchClient;
 use crate::grpc::cache_status::CacheStatusRegistry;
@@ -35,6 +36,8 @@ pub struct AppState {
     pub control_tls: Arc<ControlPlaneTls>,
     /// Self-protection of the 9080 listener: access log, IP allowlist, WAF.
     pub protection: Arc<SelfProtection>,
+    /// Lifecycle of the loopback unified-auth portal listener.
+    pub unified_auth: PortalRuntime,
 }
 
 impl AppState {
@@ -51,6 +54,7 @@ impl AppState {
             cache_status: CacheStatusRegistry::new(),
             control_tls: Arc::new(ControlPlaneTls::new(false)),
             protection: Arc::new(SelfProtection::new()),
+            unified_auth: PortalRuntime::default(),
         }
     }
 
@@ -70,6 +74,7 @@ impl AppState {
             cache_status,
             control_tls: Arc::new(ControlPlaneTls::new(false)),
             protection: Arc::new(SelfProtection::new()),
+            unified_auth: PortalRuntime::default(),
         }
     }
 

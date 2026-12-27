@@ -12,11 +12,12 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 pub const SNAPSHOT_SCHEMA: i64 = 2;
-pub const INSTANCE_SETTING_KEYS: [&str; 4] = [
+pub const INSTANCE_SETTING_KEYS: [&str; 5] = [
     "notification_settings",
     "login_security",
     "passkey_enabled",
     "proxy.client_max_body_size",
+    "unified_auth",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -426,9 +427,44 @@ fn strip_row_secrets(spec: &TableSpec, rows: Vec<Value>) -> Vec<Value> {
                     object.remove(*field);
                 }
             }
+            if spec.name == "instance_settings" {
+                redact_instance_setting_row(&mut row);
+            }
             row
         })
         .collect()
+}
+
+/// Removes the sensitive fields nested inside `instance_settings.value` for
+/// `unified_auth` (its master secret and ES256 signing key). The column is a
+/// JSON string, so table-level `secrets` entries cannot reach them; restore
+/// fills them back from the live row when they are absent, as with any other
+/// redacted secret.
+fn redact_instance_setting_row(row: &mut Value) {
+    let Some(object) = row.as_object_mut() else {
+        return;
+    };
+    if object.get("key").and_then(Value::as_str) != Some("unified_auth") {
+        return;
+    }
+    let Some(value) = object.get_mut("value") else {
+        return;
+    };
+    let Some(raw) = value.as_str() else {
+        *value = Value::String("{}".to_string());
+        return;
+    };
+    let Ok(mut parsed) = serde_json::from_str::<Value>(raw) else {
+        *value = Value::String("{}".to_string());
+        return;
+    };
+    let Some(settings) = parsed.as_object_mut() else {
+        *value = Value::String("{}".to_string());
+        return;
+    };
+    settings.remove("client_secret");
+    settings.remove("private_key_der_b64");
+    *value = Value::String(parsed.to_string());
 }
 
 /// A snapshot safe for the ordinary version-detail API and CLI output.
@@ -623,19 +659,52 @@ mod tests {
 
     #[test]
     fn output_sanitizer_covers_private_keys_and_credentials() {
+        let unified = json!({
+            "enabled": true,
+            "public_url": "https://sso.example.com",
+            "client_secret": "unified-master-secret",
+            "private_key_der_b64": "unified-private-key",
+            "jwk_x": "public-x"
+        })
+        .to_string();
         let snapshot = json!({"tables": {
             "site_certificates": [{"id": "a", "key_pem": "PRIVATE", "acme_dns_config": {"token": "x"}}],
             "site_basic_auth": [{"credentials": [{"username": "a", "password": "b"}]}],
-            "oidc_providers": {"id": "p", "client_secret": "secret"}
+            "oidc_providers": {"id": "p", "client_secret": "secret"},
+            "instance_settings": [
+                {"key": "unified_auth", "value": unified},
+                {"key": "login_security", "value": "{\"max_attempts\":5}"}
+            ]
         }});
-        let output = sanitize_snapshot_for_output(&snapshot).to_string();
-        assert!(!output.contains("PRIVATE"));
-        assert!(!output.contains("password"));
-        assert!(!output.contains("secret"));
+        let output = sanitize_snapshot_for_output(&snapshot);
+        let text = output.to_string();
+        assert!(!text.contains("PRIVATE"));
+        assert!(!text.contains("password"));
+        assert!(!text.contains("secret"));
+        assert!(!text.contains("unified-master-secret"));
+        assert!(!text.contains("unified-private-key"));
+        assert!(text.contains("https://sso.example.com"));
+        let unified_row = output["tables"]["instance_settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["key"] == "unified_auth")
+            .unwrap();
+        let saved: Value =
+            serde_json::from_str(unified_row["value"].as_str().unwrap())
+                .unwrap();
+        assert!(saved.get("client_secret").is_none());
+        assert!(saved.get("private_key_der_b64").is_none());
+        assert_eq!(saved["enabled"], json!(true));
     }
 
     #[test]
     fn jwt_secret_is_not_an_instance_configuration_key() {
         assert!(!INSTANCE_SETTING_KEYS.contains(&"jwt_secret"));
+    }
+
+    #[test]
+    fn unified_auth_is_an_instance_configuration_key() {
+        assert!(INSTANCE_SETTING_KEYS.contains(&"unified_auth"));
     }
 }

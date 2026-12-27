@@ -253,6 +253,64 @@ fn uuid_field(row: &Value, field: &str) -> Option<Uuid> {
         .and_then(|value| Uuid::parse_str(value).ok())
 }
 
+/// Restores the nested secret fields of the `unified_auth` instance setting
+/// when a snapshot was redacted (ordinary config versions). Encrypted backups
+/// carry the fields directly and win over the live row.
+fn merge_unified_auth_secrets(
+    base: Option<&Value>,
+    merged: &mut Value,
+) -> Result<(), DbErr> {
+    if json_key(merged, "key").as_deref() != Some("unified_auth") {
+        return Ok(());
+    }
+    let Some(Value::String(raw)) = merged.get("value") else {
+        return Err(DbErr::Custom(
+            "instance_settings.unified_auth value must be a JSON string".into(),
+        ));
+    };
+    let mut snapshot: Value = serde_json::from_str(raw).map_err(|err| {
+        DbErr::Custom(format!(
+            "instance_settings.unified_auth value is invalid JSON: {err}"
+        ))
+    })?;
+    let Some(settings) = snapshot.as_object_mut() else {
+        return Err(DbErr::Custom(
+            "instance_settings.unified_auth value must be a JSON object".into(),
+        ));
+    };
+    let base_settings = base
+        .and_then(|row| row.get("value"))
+        .and_then(Value::as_str)
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    for field in ["client_secret", "private_key_der_b64"] {
+        let present = settings
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.is_empty());
+        if present {
+            continue;
+        }
+        let live = base_settings
+            .as_ref()
+            .and_then(|settings| settings.get(field))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty());
+        let Some(live) = live else {
+            return Err(DbErr::Custom(format!(
+                "instance_settings.unified_auth cannot be restored without {field}; use an encrypted backup"
+            )));
+        };
+        settings.insert(field.to_string(), Value::String(live.to_string()));
+    }
+    let encoded = serde_json::to_string(&snapshot).map_err(|err| {
+        DbErr::Custom(format!(
+            "instance_settings.unified_auth value cannot be encoded: {err}"
+        ))
+    })?;
+    merged["value"] = Value::String(encoded);
+    Ok(())
+}
+
 async fn merge_row<C: ConnectionTrait>(
     db: &C,
     spec: &TableSpec,
@@ -317,6 +375,9 @@ async fn merge_row<C: ConnectionTrait>(
 
     let mut merged = base.cloned().unwrap_or_else(|| json!({}));
     merge_shallow(&mut merged, &row);
+    if spec.name == "instance_settings" {
+        merge_unified_auth_secrets(base, &mut merged)?;
+    }
     for (field, info) in columns {
         if merged.get(field).is_none() && schema == 1 {
             if let Some(default) = &info.default {
@@ -1376,6 +1437,60 @@ mod tests {
             &json!({"cert_pem": "cert"})
         ));
         assert!(!required_secret("site_ssl", "key_pem", &json!({})));
+    }
+
+    #[test]
+    fn unified_auth_restore_preserves_redacted_live_secrets() {
+        let live = json!({
+            "key": "unified_auth",
+            "value": json!({
+                "enabled": true,
+                "public_url": "https://sso.example.com",
+                "client_secret": "live-master",
+                "private_key_der_b64": "live-private-key",
+                "jwk_x": "x"
+            })
+            .to_string()
+        });
+        let mut restored = json!({
+            "key": "unified_auth",
+            "value": json!({
+                "enabled": false,
+                "public_url": "https://new.example.com",
+                "jwk_x": "new-x"
+            })
+            .to_string()
+        });
+        merge_unified_auth_secrets(Some(&live), &mut restored).unwrap();
+        let saved: Value =
+            serde_json::from_str(restored["value"].as_str().unwrap()).unwrap();
+        assert_eq!(saved["enabled"], json!(false));
+        assert_eq!(saved["public_url"], json!("https://new.example.com"));
+        assert_eq!(saved["client_secret"], json!("live-master"));
+        assert_eq!(saved["private_key_der_b64"], json!("live-private-key"));
+
+        // An encrypted backup carries replacement secrets and must not be
+        // overwritten by the live values.
+        let mut backup = json!({
+            "key": "unified_auth",
+            "value": json!({
+                "client_secret": "backup-master",
+                "private_key_der_b64": "backup-private-key"
+            })
+            .to_string()
+        });
+        merge_unified_auth_secrets(Some(&live), &mut backup).unwrap();
+        let saved: Value =
+            serde_json::from_str(backup["value"].as_str().unwrap()).unwrap();
+        assert_eq!(saved["client_secret"], json!("backup-master"));
+        assert_eq!(saved["private_key_der_b64"], json!("backup-private-key"));
+
+        // Without a live row, a redacted snapshot cannot invent secrets.
+        let mut fresh = json!({
+            "key": "unified_auth",
+            "value": json!({"enabled": true}).to_string()
+        });
+        assert!(merge_unified_auth_secrets(None, &mut fresh).is_err());
     }
 
     #[test]

@@ -15,6 +15,7 @@ centrally-controlled Web Application Firewall built on
 | [deployment.md](./deployment.md) | Docker Compose, binary + systemd, and distributed (server + agents) topologies |
 | [cli.md](./cli.md) | Administrator binary CLI — run modes, break-glass maintenance commands (`user`/`mode`/`security`/`config`), incident runbooks |
 | [user-guide.md](./user-guide.md) | Dashboard walkthrough — sites, rules, policies, IP access, rate limiting |
+| [unified-auth-threat-model.md](./unified-auth-threat-model.md) | Unified authentication portal — trust boundaries, threats, mitigations, residual risks and test coverage |
 | [http-lifecycle.md](./http-lifecycle.md) | Where every feature acts in the request pipeline — the WAF check order, caching, error pages, and how to debug with it |
 | [api.md](./api.md) | REST API reference (base URL `https://<host>:9080/api/v1`) |
 | [ai-crawl.md](./ai-crawl.md) | AI Crawl Control — crawler families, per-site policy, generated robots.txt / llms.txt |

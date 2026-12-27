@@ -59,6 +59,7 @@ pub mod system_tls;
 pub mod tags;
 pub mod tls_settings;
 pub mod tunnels;
+pub mod unified_auth;
 pub mod upgrade;
 pub mod users;
 pub(crate) mod validation;
@@ -193,6 +194,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(site_basic_auth::routes())
         .merge(site_oidc::routes())
         .merge(oidc_providers::routes())
+        .merge(unified_auth::routes())
         .merge(oidc_login::routes())
         .merge(keys::routes())
         .merge(users::routes())

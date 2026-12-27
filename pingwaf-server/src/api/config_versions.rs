@@ -195,12 +195,22 @@ async fn rollback_version(
         config_history::rollback(&state.db, version_id, Some(&current.email))
             .await?;
 
+    let mut post_warnings = Vec::new();
     match outcome.scope {
         VersionScope::Site(site_id) => {
             touch_site(&state, site_id).await?;
             notify_config_changed(&state, site_id, Some(&current.email)).await;
         },
         VersionScope::Global | VersionScope::Deployment => {
+            if let Err(error) = state.unified_auth.reconcile(&state).await {
+                tracing::error!(
+                    error = %error,
+                    "configuration rolled back but unified auth portal reconcile failed"
+                );
+                post_warnings.push(format!(
+                    "unified auth portal reconcile failed: {error}"
+                ));
+            }
             // The restored settings ride in every bundle.
             notify_all_config_changed(&state, Some(&current.email)).await;
         },
@@ -221,6 +231,7 @@ async fn rollback_version(
             VersionScope::Global => "global".to_string(),
             VersionScope::Deployment => "deployment".to_string(),
         },
+        "warnings": post_warnings,
     })))
 }
 

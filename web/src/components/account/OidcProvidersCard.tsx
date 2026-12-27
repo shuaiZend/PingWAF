@@ -219,6 +219,11 @@ export function OidcProvidersCard({ canWrite }: { canWrite: boolean }) {
                     <span className="truncate text-sm font-medium text-fg-strong">
                       {provider.name}
                     </span>
+                    {provider.managed && (
+                      <Badge tone="neutral">
+                        {t('pages.account.oidcProviderManaged')}
+                      </Badge>
+                    )}
                     {!provider.enabled && (
                       <Badge tone="neutral">
                         {t('pages.account.oidcProviderDisabled')}
@@ -236,7 +241,7 @@ export function OidcProvidersCard({ canWrite }: { canWrite: boolean }) {
                     {provider.issuer}
                   </span>
                 </div>
-                {canWrite && (
+                {canWrite && !provider.managed && (
                   <div className="flex shrink-0 items-center gap-1">
                     <Button
                       size="sm"

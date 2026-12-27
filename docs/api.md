@@ -4808,13 +4808,19 @@ can show what a delete or a disable would affect before it is attempted.
     "client_id": "pingap", "client_secret": "***",
     "scopes": ["openid", "email", "profile"],
     "site_count": 2,
+    "managed": false,
     "created_at": "2026-10-01T00:00:00Z",
     "updated_at": "2026-10-01T00:00:00Z" } ]
 ```
 
 `client_secret` is masked on every read path — `"***"` when a secret is
 stored, `""` when it is not (a public client has a legitimate empty secret),
-and the stored value is never echoed.
+and the stored value is never echoed. `managed: true` marks the generated
+**PingWAF Unified Auth** provider: it is maintained from the unified-auth
+settings, cannot be edited or deleted through this API, and its display name
+is reserved. A provider selected as the unified-auth portal's external IdP
+cannot be disabled while the portal actively uses it and cannot be deleted
+until that selection is cleared (both answer `409 conflict`).
 
 ### POST /oidc/providers
 
@@ -4867,6 +4873,183 @@ Delete a provider. A provider still referenced by sites is refused with
 first` — because the site foreign key is `ON DELETE SET NULL` and the delete
 would otherwise silently leave those sites unconfigured. Success returns
 `{ "deleted": true }`.
+
+---
+
+## Unified Authentication
+
+The unified authentication portal lets one portal domain front several
+protected sites. Admin configuration lives under `/api/v1`; all other headings
+in this section are served by the portal listener
+(`http://127.0.0.1:9081` by default, loopback-only), normally exposed through
+a normal site. The portal publishes its own OIDC Provider endpoints so each
+application site can keep using the built-in `oidc` plugin with per-site
+client credentials.
+
+Admin endpoints require an administrator Bearer token. Portal endpoints are
+public browser/server endpoints; HTTPS is required outside loopback, and in
+HTTPS deployments portal session/CSRF/state cookies use the `__Host-` prefix
+with `Secure`, `Path=/` and no `Domain`. Portal rate limiting derives the
+client address from `X-Real-IP`, then the right-most `X-Forwarded-For` hop,
+only when the TCP peer is loopback; the fronting reverse proxy must overwrite
+these headers (see the user guide for an Nginx example).
+
+### GET /unified-auth
+
+Return the deployment's unified-auth settings. Secrets and key material are
+never returned.
+
+**Response (200):**
+```json
+{
+  "enabled": true,
+  "domain": "https://sso.pingwaf.local",
+  "public_url": "https://sso.pingwaf.local",
+  "auth_mode": "both",
+  "provider_id": "11111111-1111-4111-8111-111111111111",
+  "builtin_provider_id": "9e770000-0000-4000-8000-0000000000a1",
+  "callback_url": "https://sso.pingwaf.local/login/oidc/callback",
+  "local_login_enabled": true,
+  "oidc_login_enabled": true,
+  "internal_upstream": "http://127.0.0.1:9081"
+}
+```
+
+### PUT /unified-auth
+
+Update unified-auth settings. Every field is optional; omitting `provider_id`
+keeps the stored selection while sending `null` clears it. When enabled, an
+HTTPS origin (HTTP only for loopback development) and, for `auth_mode` `oidc`
+or `both`, an enabled external OIDC provider with a valid issuer are required.
+Saving settings and regenerating the built-in provider is transactional; login
+method/provider/issuer/origin changes revoke affected portal sessions.
+
+**Request:**
+```json
+{
+  "enabled": true,
+  "domain": "sso.pingwaf.local",
+  "auth_mode": "both",
+  "provider_id": "11111111-1111-4111-8111-111111111111"
+}
+```
+
+**Response (200):** same shape as `GET /unified-auth`.
+
+Errors: `400 bad_request` for invalid origin/provider/issuer; `409 conflict`
+when disabling the portal while sites still reference the built-in provider
+(`N site(s) still use the unified auth provider; switch or disable their OIDC
+gate first`).
+
+### GET /
+
+Portal landing page on the portal origin (not `/api/v1`). Returns `200` HTML
+with a sign-out form when a portal session exists; otherwise redirects (`303`)
+to `/login`.
+
+### GET /login
+
+Render the portal login page. Query `next` is an optional same-origin return
+path; unsafe or portal-auth paths normalize to `/`. Sets the CSRF cookie
+(`__Host-pingwaf_sso_csrf` on HTTPS) when none exists and redirects already
+signed-in visitors to `next`.
+
+### POST /login
+
+Password sign-in for a deployment visitor account. Requires an exact portal
+`Origin` header matching the configured origin and the double-submit
+`csrf_token` form field matching the CSRF cookie. Unknown, disabled and
+wrong-password accounts receive the same `401` response.
+
+**Form fields:**
+```
+email=visitor@example.com&password=...&next=/&csrf_token=...
+```
+
+**Response:** `303` redirect to `next` with the portal session cookie;
+`400` for missing fields; `401` for invalid credentials; `403` for missing or
+mismatched CSRF/Origin; `429` when rate limited.
+
+### POST /logout
+
+Sign out the portal session. Requires the same `Origin` and `csrf_token`
+checks as password login; it deletes only the unified portal session and
+returns `303` to `/login` with an expired session cookie.
+
+### GET /login/oidc/start
+
+Begin federation to the configured external OIDC provider. Query `next` is an
+optional same-origin return path. Generates one-time state/nonce/PKCE values,
+stores them in `visitor_auth_states`, sets a per-transaction state cookie
+(`__Host-pingwaf_sso_oidc_state_<tag>` on HTTPS) and returns `303` to the
+provider's authorization endpoint. `403` when OIDC login is disabled; `502`
+when the provider cannot be discovered.
+
+### GET /login/oidc/callback
+
+The single external OIDC redirect URI (`<portal-origin>/login/oidc/callback`).
+Query `code` and `state` (or provider `error`). Verifies the state cookie
+matches the stored state and portal origin, consumes the state atomically,
+exchanges the code, validates the ID token (issuer, audience, nonce, `iat`,
+`azp`) and creates the portal session. Always clears the state cookie on both
+success and failure.
+
+**Response:** `303` redirect to the saved `next` with the portal session cookie;
+`400` for missing/mismatched/expired/replayed state; `403` for invalid ID token
+or disabled provider; `502/500` for upstream discovery/exchange/JWKS failures.
+
+### GET /.well-known/openid-configuration
+
+Portal OIDC discovery document for application sites. Returns `issuer`,
+`authorization_endpoint`, `token_endpoint`, `jwks_uri`, supported response
+types/algorithms/scopes, token auth methods and PKCE `S256`. `404` when
+unified auth is disabled.
+
+### GET /oauth2/authorize
+
+OIDC authorization endpoint used by the data plane's `oidc` plugin. Requires
+an active portal session (otherwise `303` to `/login?next=...`).
+
+Query parameters: `response_type=code`, `client_id` (`site-{site_id}`),
+`redirect_uri`, `scope` (contains `openid`), `state`, `nonce`,
+`code_challenge` and `code_challenge_method=S256`. The redirect URI host must
+match a configured site using the built-in provider and must exactly match the
+site's configured/derived callback URL; public non-loopback callbacks require
+HTTPS. `client_id`, redirect URI and PKCE are validated before issuing a
+short-lived one-time authorization code and redirecting (`303`) with
+`code` and `state`. Rejects unknown scopes, unsafe redirects and non-S256 PKCE
+with `400/403`.
+
+### POST /oauth2/token
+
+Exchange an authorization code. Accepts `application/x-www-form-urlencoded`
+with `grant_type=authorization_code`, `code`, `redirect_uri` and
+`code_verifier`; client authentication uses HTTP Basic or `client_id` /
+`client_secret` form fields.
+
+Before signing the ID token it re-checks client credentials, redirect URI,
+PKCE, the site's OIDC configuration, and (for local accounts) visitor enabled
+state, token version and site grant. The token is prepared and signed first;
+the code is then deleted atomically, so concurrent exchanges have one winner
+and signing failures do not consume a code.
+
+**Response (200):**
+```json
+{
+  "access_token": "random-token",
+  "token_type": "Bearer",
+  "expires_in": 3600,
+  "id_token": "eyJhbGciOiJFUzI1NiIsImtpZCI6Ii4uLiJ9..."
+}
+```
+
+Errors are plain-text `400`/`401`/`500`; responses carry
+`Cache-Control: no-store`.
+
+### GET /oauth2/jwks
+
+Portal JWKS containing the ES256 P-256 signing key (`kty`, `crv`, `x`, `y`,
+`alg`, `use`, `kid`). `404` when unified auth is disabled.
 
 ---
 
@@ -5953,11 +6136,12 @@ or edit the offending scopes — clearing their `path` to the whole-site default
 {
   "restored_version": 412,
   "new_version": 418,
-  "scope": "3f5c…"
+  "scope": "3f5c…",
+  "warnings": []
 }
 ```
 
-`scope` is `"global"` for shared settings, `"deployment"` for a full-deployment rollback, otherwise the site UUID. The live state is archived before a rollback is applied. Secret fields in the detail response are sanitized, including snapshots recorded before that rule existed.
+`scope` is `"global"` for shared settings, `"deployment"` for a full-deployment rollback, otherwise the site UUID. The live state is archived before a rollback is applied. Secret fields in the detail response are sanitized, including snapshots recorded before that rule existed. After a global or deployment rollback the unified-auth portal listener is reconciled with the restored settings (started when enabled, stopped when disabled); a reconcile failure is returned in `warnings` rather than misreported as a failed rollback.
 
 The same history is reachable from a shell — `pingwaf config history|show|rollback` — but that path writes straight to PostgreSQL and does not notify a running control plane; see [deployment.md → Maintenance CLI](./deployment.md#maintenance-cli-break-glass).
 
@@ -6140,7 +6324,7 @@ rollback — leaves no restored rows and no pre-restore record.
 ```
 
 On success, affected agents are notified (including empty bundles) and
-notifications, API protection and TLS are refreshed where possible;
+notifications, API protection, unified-auth portal lifecycle and TLS are refreshed where possible;
 post-commit refresh failures are returned as `warnings`, not misreported as a
 failed restore. `new_version` may be `null` when the history row could not be
 recorded — the restore itself still succeeded. The preview (from the upload
