@@ -71,3 +71,28 @@ La liste complète, avec les variables exactes, les étapes de sauvegarde et les
 avertissements de rotation, se trouve dans
 [SECURITY.md](https://github.com/shuaiZend/PingWAF/blob/main/SECURITY.md#hardening-checklist)
 et [docs/deployment.md](https://github.com/shuaiZend/PingWAF/blob/main/docs/deployment.md).
+
+## Portail d'authentification unifiée
+
+Quand plusieurs sites partagent un même fournisseur OIDC externe, le portail
+d'authentification unifiée optionnel leur donne une seule page de connexion et
+une seule URL de retour à enregistrer auprès du fournisseur. Activez-le dans
+**Security Assets → Site auth → Unified authentication** : définissez l'origine
+publique du portail (HTTPS hors localhost), choisissez Password, OIDC ou both,
+et faites pointer l'upstream d'un site PingWAF normal vers le listener du
+portail en loopback (`127.0.0.1:9081` par défaut ; `PINGWAF_UNIFIED_AUTH_ADDR`
+le remplace). Les sites applicatifs sélectionnent ensuite le fournisseur
+intégré **PingWAF Unified Auth**. Le fournisseur OIDC externe n'a besoin que de
+`<portal-origin>/login/oidc/callback`.
+
+Le listener n'écoute qu'en loopback. Son limiteur de débit ne croit
+`X-Real-IP`, puis le saut le plus à droite de `X-Forwarded-For`, que depuis un
+pair loopback : le proxy frontal doit écraser ces en-têtes et ne jamais
+transmettre les valeurs du client ; un site PingWAF en front doit utiliser
+`forwarded_headers = replace` ou `off`. Les sessions concernées sont révoquées
+si le mode de connexion, le fournisseur, l'issuer ou l'origine du portail
+changent. Les versions de configuration et les sauvegardes masquent le secret
+maître du portail et la clé privée ES256 ; restaurer un instantané masqué sans
+clé active est refusé. Voir le
+[modèle de menaces de l'authentification unifiée](https://github.com/shuaiZend/PingWAF/blob/main/docs/unified-auth-threat-model.md)
+pour les frontières de confiance et les risques résiduels.

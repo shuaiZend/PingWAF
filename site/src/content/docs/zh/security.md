@@ -46,3 +46,20 @@ PingWAF 位于其所保护应用的请求路径上，因此它自身的安全漏
 6. **MCP 与 AI**——MCP 的 `write` key 等同于 fleet-wide 管理员凭据；`read` key 只能看到其属主拥有的站点。内置 AI 助手会把工具结果（站点、日志、WAF 事件、审计条目）发送给所配置的第三方 provider，仅在该数据允许离开部署时启用。
 
 完整清单（含具体环境变量、备份步骤与轮换注意事项）见 [SECURITY.md](https://github.com/shuaiZend/PingWAF/blob/main/SECURITY.md#hardening-checklist) 与 [docs/deployment.md](https://github.com/shuaiZend/PingWAF/blob/main/docs/deployment.md)。
+
+## 统一认证门户
+
+多个站点共用同一个外部 OIDC Provider 时，可选的统一认证门户为它们提供一个统一登录页，
+外部 Provider 只需注册一个回调地址。在 **Security Assets → Site auth → Unified
+authentication** 中启用：填写门户的公开 origin（localhost 之外必须使用 HTTPS），选择
+Password、OIDC 或 both，并让一个普通 PingWAF 站点的 upstream 指向环回地址上的门户
+监听器（默认 `127.0.0.1:9081`，可用 `PINGWAF_UNIFIED_AUTH_ADDR` 覆盖）。应用站点随后
+在 OIDC 配置中选择内置的 **PingWAF Unified Auth** Provider。外部 IdP 只需注册
+`<portal-origin>/login/oidc/callback`。
+
+监听器只绑定环回地址。它的限流器仅对 loopback 对端信任 `X-Real-IP`（其次是
+`X-Forwarded-For` 最右一跳），因此前置代理必须覆盖这些头，不能透传客户端提供的值；
+用 PingWAF 站点在前方时应把 `forwarded_headers` 设为 `replace` 或 `off`。登录方式、
+Provider、issuer 或门户 origin 变化时会撤销受影响的会话。配置版本和备份会脱敏门户
+主密钥与 ES256 私钥；没有 live 密钥时，恢复脱敏快照会被拒绝。信任边界和残余风险见
+[统一认证威胁模型](https://github.com/shuaiZend/PingWAF/blob/main/docs/unified-auth-threat-model.md)。

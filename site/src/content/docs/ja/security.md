@@ -35,3 +35,25 @@ PingWAF は保護対象アプリケーションのリクエスト経路に位置
 6. **MCP と AI**——MCP の `write` キーは fleet-wide の管理者資格情報です。`read` キーは所有者のサイトのみを参照します。内蔵 AI アシスタントはツール結果（サイト、ログ、WAF イベント、監査エントリ）を設定した外部プロバイダへ送信するため、そのデータがデプロイ外へ出てよい場合にのみ有効化してください。
 
 環境変数・バックアップ手順・ローテーションの注意点を含む完全なチェックリストは [SECURITY.md](https://github.com/shuaiZend/PingWAF/blob/main/SECURITY.md#hardening-checklist) と [docs/deployment.md](https://github.com/shuaiZend/PingWAF/blob/main/docs/deployment.md) にあります。
+
+## 統合認証ポータル
+
+複数のサイトが同じ外部 OIDC Provider を共有する場合、オプションの統合認証ポータルを
+利用できます。統合ログインページと、外部 Provider に登録する単一のコールバック URL
+を提供します。**Security Assets → Site auth → Unified authentication** で有効にし、
+公開ポータルの origin（localhost 以外は HTTPS 必須）を入力して Password・OIDC・both
+を選択し、通常の PingWAF サイトの upstream をループバック上のポータルリスナー
+（既定 `127.0.0.1:9081`、`PINGWAF_UNIFIED_AUTH_ADDR` で変更可）に向けます。各アプリ
+サイトは組み込みの **PingWAF Unified Auth** Provider を選択します。外部 IdP に
+登録するコールバックは `<portal-origin>/login/oidc/callback` の 1 つだけです。
+
+リスナーはループバックのみです。レート制限はループバックのピアからのみ `X-Real-IP`
+（次に `X-Forwarded-For` の最右ホップ）を信頼するため、フロントプロキシはこれらの
+ヘッダーを必ず上書きし、クライアント値をそのまま渡してはいけません。PingWAF サイト
+を前段に置く場合は `forwarded_headers` を `replace` または `off` にします。ログイン
+方式・Provider・issuer・ポータル origin を変更すると該当セッションは失効します。
+設定バージョンとバックアップはポータルのマスターシークレットと ES256 秘密鍵を伏せ
+ます。live の秘密鍵なしに伏せたスナップショットを復元することは拒否されます。信頼
+境界と残余リスクは
+[統合認証の脅威モデル](https://github.com/shuaiZend/PingWAF/blob/main/docs/unified-auth-threat-model.md)
+を参照してください。

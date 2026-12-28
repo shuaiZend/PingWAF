@@ -70,3 +70,28 @@ La lista completa, con variables exactas, pasos de copia y advertencias de
 rotación, está en
 [SECURITY.md](https://github.com/shuaiZend/PingWAF/blob/main/SECURITY.md#hardening-checklist)
 y [docs/deployment.md](https://github.com/shuaiZend/PingWAF/blob/main/docs/deployment.md).
+
+## Portal de autenticación unificado
+
+Cuando varios sitios comparten un mismo proveedor OIDC externo, el portal de
+autenticación unificado opcional les ofrece una única página de inicio de sesión
+y una única URL de retorno que registrar en el proveedor. Actívalo en
+**Security Assets → Site auth → Unified authentication**: elige el origen
+público del portal (HTTPS fuera de localhost), selecciona Password, OIDC o both
+y apunta el upstream de un sitio PingWAF normal al listener del portal en
+loopback (`127.0.0.1:9081` por defecto; `PINGWAF_UNIFIED_AUTH_ADDR` lo cambia).
+Los sitios de aplicación seleccionan entonces el proveedor integrado
+**PingWAF Unified Auth**. El IdP externo solo necesita
+`<portal-origin>/login/oidc/callback`.
+
+El listener solo escucha en loopback. Su limitador de tasa confía en
+`X-Real-IP` (y después en el salto más a la derecha de `X-Forwarded-For`) solo
+cuando el par es loopback; el proxy frontal debe sobrescribir esas cabeceras y
+nunca reenviar valores del cliente; un sitio PingWAF delante debe usar
+`forwarded_headers = replace` u `off`. Las sesiones afectadas se revocan al
+cambiar el modo de inicio de sesión, el proveedor, el issuer o el origen del
+portal. Las versiones de configuración y las copias de seguridad ocultan el
+secreto maestro del portal y la clave privada ES256; restaurar una instantánea
+ocultada sin la clave viva se rechaza. Consulta el
+[modelo de amenazas de la autenticación unificada](https://github.com/shuaiZend/PingWAF/blob/main/docs/unified-auth-threat-model.md)
+para los límites de confianza y los riesgos residuales.

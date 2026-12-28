@@ -74,3 +74,26 @@ The complete checklist — with the exact environment variables, backup steps an
 rotation caveats — is in
 [SECURITY.md](https://github.com/shuaiZend/PingWAF/blob/main/SECURITY.md#hardening-checklist)
 and [docs/deployment.md](https://github.com/shuaiZend/PingWAF/blob/main/docs/deployment.md).
+
+## Unified authentication portal
+
+When several sites share one external OIDC provider, the optional unified
+authentication portal gives them one login page and one callback URL to
+register with the provider. Configure it under **Security Assets → Site auth →
+Unified authentication**: set the public portal origin (HTTPS outside
+localhost), choose Password, OIDC, or both, and point a normal PingWAF site's
+upstream at the loopback portal listener (`127.0.0.1:9081` by default;
+`PINGWAF_UNIFIED_AUTH_ADDR` overrides it). Application sites then select the
+built-in **PingWAF Unified Auth** provider. The external IdP only needs
+`<portal-origin>/login/oidc/callback`.
+
+The listener binds loopback only. Its rate limiter trusts `X-Real-IP`, then
+the right-most `X-Forwarded-For` hop, only from a loopback peer — the fronting
+proxy must overwrite those headers and never pass client-supplied values
+through; a PingWAF site in front should use `forwarded_headers = replace` or
+`off`. Sessions are revoked when the login mode, provider, issuer or portal
+origin changes. Configuration versions and backups redact the portal master
+secret and ES256 private key; restoring a redacted snapshot without the live
+secret is refused. See the
+[unified authentication threat model](https://github.com/shuaiZend/PingWAF/blob/main/docs/unified-auth-threat-model.md)
+for the trust boundaries and residual risks.
