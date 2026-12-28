@@ -44,6 +44,7 @@ pub mod command_type {
     pub const UPDATE_SITE: i32 = 6;
     pub const RESTART_AGENT: i32 = 7;
     pub const FLUSH_LOGS: i32 = 8;
+    pub const KEEPALIVE: i32 = 9;
 }
 
 /// Upper bound on the `block_ip` duration a dashboard command may carry, in

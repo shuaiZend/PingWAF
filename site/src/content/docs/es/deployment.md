@@ -93,3 +93,15 @@ Las claves de enrolamiento se crean desde la consola (`POST /api/v1/agents/enrol
 La unidad incluida ejecuta como usuario `pingwaf` con `Restart=always`, `LimitNOFILE=65536` y `ProtectSystem=strict`, con escritura limitada a `/var/lib/pingwaf` y `/etc/pingwaf`. No hay señal de reload: los cambios llegan por el plano de control y un cambio de binario o unidad requiere `systemctl restart pingwaf`.
 
 La consola usa HTTPS desde el primer arranque con un certificado autofirmado. Define `PINGWAF_TLS_SANS` con el hostname real antes de generarlo, sube un certificado en **Ajustes → HTTPS del plano de control**, o pon `PINGWAF_TLS_ENABLED=false` si hay un proxy que termina TLS.
+
+## gRPC detrás de un proxy inverso
+
+Cuando una pasarela L7 (Kong, nginx) está delante del puerto gRPC, su
+`read_timeout` cierra un RPC en streaming inactivo. Mantén el tiempo de espera
+al menos al doble del intervalo keepalive de 20s del servidor (120–300s).
+`Heartbeat` y `TunnelControl` envían ahora `ServerKeepalive` tras cada latido
+del cliente (`Heartbeat` también cada 20s inactivo), y el servidor también envía
+HTTP/2 keepalive PING. Define `PINGWAF_GRPC_TRUSTED_PROXIES` con las IP/CIDR de
+la pasarela para que la fuente de conexión del agente se lea de
+`X-Forwarded-For`; la pasarela debe sobrescribir esa cabecera y un peer no
+confiable no puede influir en ella.

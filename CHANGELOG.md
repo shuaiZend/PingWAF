@@ -26,6 +26,15 @@ verbatim for reference and attribution, and is not maintained here.
 
 ### Fixed
 
+- **Long-lived gRPC streams stay alive behind L7 proxies.** `Heartbeat` and
+  `TunnelControl` now answer each client heartbeat with a small
+  `ServerKeepalive` frame (plus a 20s idle timer), and the gRPC server sends
+  HTTP/2 keepalive PINGs. A Kong-style `read_timeout` no longer resets the
+  stream and makes agents reconnect. `PINGWAF_GRPC_TRUSTED_PROXIES` lets a
+  configured gRPC gateway supply the real client address through
+  `X-Forwarded-For` for the agent's Connection source; untrusted peers
+  cannot influence it. Fixes issue #174.
+
 - **A top-client-IP quick block stays visible in the IP blacklist.** The
   `agent_blocked_ips` mirror now records whether a row came from a heartbeat
   report or from `POST /blocked-ips/block`: a heartbeat report can only

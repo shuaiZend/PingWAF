@@ -159,3 +159,12 @@ MCP 的 `write` key 等同于 fleet-wide 管理员凭据；内置 AI 助手会�
 启用。漏洞请通过
 [GitHub Security Advisories](https://github.com/shuaiZend/PingWAF/security/advisories/new)
 或 `security@pingwaf.com` 私密报告。
+
+## gRPC 反向代理
+
+Kong、nginx 等 L7 网关前置 gRPC 端口时，其 `read_timeout` 会断开空闲的流式 RPC。
+该超时应至少为服务端 20s keepalive 间隔的两倍（120–300s）。`Heartbeat` 与
+`TunnelControl` 现在会在每条客户端心跳后发送 `ServerKeepalive`（`Heartbeat` 空闲时另每 20s 发送），
+服务端同时发送 HTTP/2 keepalive PING。把网关的 IP/CIDR 写入
+`PINGWAF_GRPC_TRUSTED_PROXIES`，节点「连接来源」才会从 `X-Forwarded-For` 读取真实
+客户端地址；网关必须覆盖该头，未受信的 peer 无法影响它。

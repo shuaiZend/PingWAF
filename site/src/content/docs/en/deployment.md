@@ -168,3 +168,14 @@ entries) to the provider you configure: enable it only where that data may
 leave the deployment. Report vulnerabilities privately through
 [GitHub Security Advisories](https://github.com/shuaiZend/PingWAF/security/advisories/new)
 or `security@pingwaf.com`.
+
+## gRPC behind a reverse proxy
+
+When an L7 gateway (Kong, nginx) fronts the gRPC port, its `read_timeout`
+closes an idle streaming RPC. Keep the timeout at least twice the server's 20s
+keepalive interval (120–300s). `Heartbeat` and `TunnelControl` now send a
+`ServerKeepalive` frame after every client heartbeat (`Heartbeat` also sends one
+every 20s while idle), and the server also sends HTTP/2 keepalive PINGs. Set
+`PINGWAF_GRPC_TRUSTED_PROXIES` to the gateway's IPs/CIDRs so the agent
+Connection source can be read from `X-Forwarded-For`; the gateway must
+overwrite that header, and an untrusted peer cannot influence it.

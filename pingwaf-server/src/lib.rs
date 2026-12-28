@@ -368,7 +368,13 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
         anyhow::anyhow!("failed to bind gRPC address {grpc_addr}: {err}")
     })?;
 
-    let mut grpc_builder = tonic::transport::Server::builder();
+    // HTTP/2 PING frames are a transport-level backstop for L7 proxies whose
+    // read timeout closes an idle gRPC stream (issue #174). The application
+    // level ServerKeepalive frames in the control plane handlers are the
+    // primary fix: not every proxy counts PINGs as upstream activity.
+    let mut grpc_builder = tonic::transport::Server::builder()
+        .http2_keepalive_interval(Some(Duration::from_secs(20)))
+        .http2_keepalive_timeout(Some(Duration::from_secs(10)));
     if shared_config.grpc_tls_enabled() {
         match (&shared_config.grpc_tls_cert, &shared_config.grpc_tls_key) {
             (Some(cert_path), Some(key_path)) => {

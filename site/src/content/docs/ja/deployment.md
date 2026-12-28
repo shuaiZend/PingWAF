@@ -118,3 +118,14 @@ MCP の `write` キーは fleet-wide の管理者資格情報であり、内蔵 
 脆弱性は
 [GitHub Security Advisories](https://github.com/shuaiZend/PingWAF/security/advisories/new)
 または `security@pingwaf.com` へ非公開で報告してください。
+
+## リバースプロキシ経由の gRPC
+
+Kong や nginx などの L7 ゲートウェイが gRPC ポートの前段に立つ場合、その
+`read_timeout` はアイドルのストリーミング RPC を切断します。タイムアウトはサーバーの
+20 秒 keepalive 間隔の少なくとも 2 倍（120–300 秒）にしてください。`Heartbeat` と
+`TunnelControl` はクライアントのハートビートごとに `ServerKeepalive` を送信し
+（`Heartbeat` はアイドル時にも 20 秒ごと）、サーバーは HTTP/2 keepalive PING も送ります。ゲートウェイの
+IP/CIDR を `PINGWAF_GRPC_TRUSTED_PROXIES` に設定すると、エージェントの「接続元」は
+`X-Forwarded-For` から読まれます。ゲートウェイはこのヘッダーを必ず上書きし、信頼できない
+ピアは影響を与えられません。

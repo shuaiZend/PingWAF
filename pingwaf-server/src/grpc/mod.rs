@@ -9,6 +9,7 @@
 //! pushes a fresh `SiteConfig` to every agent that serves the changed site.
 
 pub mod cache_status;
+pub(crate) mod client_ip;
 pub mod config;
 pub mod control_plane;
 pub mod registry;

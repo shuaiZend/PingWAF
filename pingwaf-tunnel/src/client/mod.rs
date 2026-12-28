@@ -748,6 +748,7 @@ impl Connector {
                 }
                 self.changed.notify_waiters();
             },
+            Some(Kind::Keepalive(_)) => {},
             None => {},
         }
     }

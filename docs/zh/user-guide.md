@@ -640,3 +640,12 @@ Passkey 需要安全上下文：HTTPS 主机名或 `localhost`；`http://` 或�
 控制台与 API 会下发 CSP（`default-src 'self'`、`script-src 'self'`、`frame-ancestors 'none'` 等）、
 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY` 与 `Referrer-Policy`；反向代理不得剥离或放宽，
 分源部署只应显式放宽 `connect-src`。详见 [api.md → Response security headers](../api.md#response-security-headers)。
+
+### gRPC 反向代理
+
+Kong 等 L7 网关的 `read_timeout` 会在流式 RPC 一段时间没有响应字节时断开连接（Kong 默认 60s）。
+服务端在 `Heartbeat`/`TunnelControl` 上每条客户端心跳后发送 `ServerKeepalive`（`Heartbeat` 空闲时另每 20s 发送），
+并启用 HTTP/2 keepalive PING；网关超时应设为服务端 20s keepalive 的至少两倍（120–300s）。
+经网关接入时，用 `PINGWAF_GRPC_TRUSTED_PROXIES`（逗号分隔 IP/CIDR，默认空 = 不信任）配置可信代理；
+仅当 TCP peer 在列表中时，节点「连接来源」才会从 `X-Forwarded-For`（或 `X-Real-IP`）取真实客户端地址，
+且网关必须覆盖该头。该设置只改变显示的来源地址，不改变基于 TCP peer 的权限判定。

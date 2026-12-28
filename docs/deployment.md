@@ -429,6 +429,7 @@ and therefore no file key:
 | `PINGWAF_JWT_EXPIRATION_HOURS` | `12` | Access token lifetime |
 | `PINGWAF_ALLOW_REGISTRATION` | `true` (code); `docker-compose.yml` sets `false` | Allow new user signups |
 | `PINGWAF_HEARTBEAT_INTERVAL` | `15` | Heartbeat interval handed to agents at registration. The agent-side `--heartbeat-interval-secs` flag reads the same variable and falls back to `30` |
+| `PINGWAF_GRPC_TRUSTED_PROXIES` | empty | Comma-separated IPs/CIDRs of gRPC proxies allowed to supply the agent's client address via `X-Forwarded-For`/`X-Real-IP` (only when the TCP peer is trusted; default never trusts headers) |
 | `PINGWAF_DB_MAX_CONNECTIONS` | `20` | Connection pool maximum |
 | `PINGWAF_METRIC_RETENTION_DAYS` | `7` | Days of edge-metric samples kept in `agent_metrics` |
 | `PINGWAF_CORS_ORIGINS` | `[]` (same-origin only) | Allowed CORS origins, comma-separated. With no value the API sends **no** CORS headers, so only same-origin callers work |

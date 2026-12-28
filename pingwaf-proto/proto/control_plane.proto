@@ -219,6 +219,12 @@ message AgentHeartbeat {
   // the control plane keeps its own backend facts.
   string tls_backend = 29;
   bool pq_available = 30;
+
+  // True when this agent understands the ServerKeepalive command type on the
+  // heartbeat response stream. Absent on older agents: the control plane
+  // skips the application-level keepalive for them rather than feeding a
+  // command with no payload to their decoder on every heartbeat.
+  bool supports_server_keepalive = 31;
 }
 
 /// The TLS posture an origin probe observed for one pool.
@@ -330,6 +336,7 @@ message ServerCommand {
     UpdateSiteCommand update_site = 15;
     RestartAgentCommand restart_agent = 16;
     FlushLogsCommand flush_logs = 17;
+    ServerKeepalive keepalive = 18;
   }
 }
 
@@ -343,6 +350,15 @@ enum CommandType {
   COMMAND_UPDATE_SITE = 6;
   COMMAND_RESTART_AGENT = 7;
   COMMAND_FLUSH_LOGS = 8;
+  COMMAND_KEEPALIVE = 9;
+}
+
+// Sent down a long-lived streaming response while it is otherwise idle.
+// Proxies in front of the gRPC port time out a stream when no bytes arrive
+// from upstream; the agent/connector ignores this message. `server_time` is
+// informational only and must not be used for authentication.
+message ServerKeepalive {
+  google.protobuf.Timestamp server_time = 1;
 }
 
 message RuleUpdateCommand {
@@ -1750,6 +1766,7 @@ message TunnelConnectorCommand {
   oneof kind {
     TunnelConnectorConfig config = 1;
     TunnelConnectorRevoked revoked = 2;
+    ServerKeepalive keepalive = 3;
   }
 }
 

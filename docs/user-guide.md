@@ -1602,6 +1602,27 @@ Replace the control-plane certificate only with re-enrolment in mind: nodes pin
 the self-signed anchor, so a new pair (Settings → Control plane HTTPS) requires
 running the newly generated command on each node.
 
+### gRPC behind a reverse proxy
+
+The gRPC port (`9090`) can be published through an L7 gateway such as Kong
+instead of being exposed directly. A proxy's `read_timeout` closes a streaming
+RPC when no response bytes arrive for that period — Kong defaults to 60s — so
+keep it at least twice the server's 20s keepalive interval (120–300s is a safe
+range). `Heartbeat` and `TunnelControl` send a `ServerKeepalive` frame after
+every client heartbeat; `Heartbeat` also sends one every 20s while idle, and
+the server also sends HTTP/2 keepalive PINGs. Raising the proxy timeout alone does not upgrade an
+older control plane/agent.
+
+A gRPC gateway terminates the TCP connection, so the control plane otherwise
+records its address as the agent's **Connection source**. Set
+`PINGWAF_GRPC_TRUSTED_PROXIES` to a comma-separated list of the gateway's IP
+addresses/CIDRs (empty by default) to let it resolve the client from
+`X-Forwarded-For` (or `X-Real-IP` when the former is absent): headers are read
+only when the TCP peer is in that list, trusted hops are skipped from the
+right, and a malformed value falls back to the peer. The gateway must overwrite
+the header. This setting only changes the displayed source; the peer-based
+allow/ACME decisions still use the TCP peer.
+
 ### Monitoring Agents
 
 The Agents page shows:

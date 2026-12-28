@@ -18,16 +18,16 @@ use pingwaf_proto::control_plane::{
     LogAck, LogEntry, Metric, MetricAck, MetricBatch, PairTunnelRequest,
     PairTunnelResponse, PublishCertificateRequest, PublishCertificateResponse,
     RegisterAgentRequest, RegisterAgentResponse, RuleBundle, ServerCommand,
-    SiteConfig, SiteStatus, SyncRulesRequest, TunnelConnectorCommand,
-    TunnelConnectorMessage, UpstreamHealth, VisitorChallengeRequest,
-    VisitorChallengeResponse, VisitorChangePasswordRequest,
-    VisitorChangePasswordResponse, VisitorGrantsRequest, VisitorGrantsResponse,
-    VisitorLoginRequest, VisitorLoginResponse, VisitorLogoutRequest,
-    VisitorLogoutResponse, VisitorPasskeyBeginRequest,
-    VisitorPasskeyFinishRequest, VisitorPasskeyFinishResponse,
-    VisitorPasskeyListResponse, VisitorPasskeyOptionsResponse,
-    VisitorSetVisibleRequest, VisitorSetVisibleResponse,
-    VisitorValidateRequest, VisitorValidateResponse,
+    ServerKeepalive, SiteConfig, SiteStatus, SyncRulesRequest,
+    TunnelConnectorCommand, TunnelConnectorMessage, UpstreamHealth,
+    VisitorChallengeRequest, VisitorChallengeResponse,
+    VisitorChangePasswordRequest, VisitorChangePasswordResponse,
+    VisitorGrantsRequest, VisitorGrantsResponse, VisitorLoginRequest,
+    VisitorLoginResponse, VisitorLogoutRequest, VisitorLogoutResponse,
+    VisitorPasskeyBeginRequest, VisitorPasskeyFinishRequest,
+    VisitorPasskeyFinishResponse, VisitorPasskeyListResponse,
+    VisitorPasskeyOptionsResponse, VisitorSetVisibleRequest,
+    VisitorSetVisibleResponse, VisitorValidateRequest, VisitorValidateResponse,
 };
 use sea_orm::sea_query::Expr;
 use sea_orm::{
@@ -113,6 +113,12 @@ const HOST_SAMPLE_RETENTION_HOURS: i64 = 24;
 /// the probe panel plots the newest points, and a minute of resolution covers
 /// hours of history while cutting the table to a fraction of its raw volume.
 const SAMPLE_PERSIST_INTERVAL_SECS: i64 = 60;
+
+/// Cadence of the application-level keepalive frames written to the two
+/// long-lived bidi streams. A proxy such as Kong closes a gRPC stream after
+/// its `read_timeout` (default 60s) when no response bytes arrive; 20s leaves
+/// enough margin for the default while staying cheap.
+const GRPC_SERVER_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 
 /// Last 60-second bucket persisted per agent, so downsampling holds across
 /// heartbeat batches rather than restarting with each message. One entry per
@@ -451,9 +457,13 @@ impl ControlPlaneTrait for ControlPlaneService {
     ) -> Result<Response<RegisterAgentResponse>, Status> {
         // Recorded here as well as on the heartbeat stream: an agent whose
         // stream never opens still shows the address it registered from.
-        let peer_ip = request
-            .remote_addr()
-            .map(|addr| canonical_peer_ip(addr.ip()));
+        let direct_peer_ip = request.remote_addr().map(|addr| addr.ip());
+        let peer_ip = crate::grpc::client_ip::resolve_client_ip(
+            direct_peer_ip,
+            request.metadata(),
+            &self.config.grpc_trusted_proxies,
+        )
+        .map(canonical_peer_ip);
         // The RPC is unauthenticated until the key is verified; cap attempts
         // per peer so the DB lookup plus bcrypt cannot be driven unbounded.
         if let Some(addr) = request.remote_addr() {
@@ -510,8 +520,11 @@ impl ControlPlaneTrait for ControlPlaneService {
         // loopback; a remote agent starts as a consumer and must be marked
         // explicitly. The flag is set only on insert: a re-registration must
         // not undo an operator's choice.
-        let acme_issuer = peer_ip
-            .as_deref()
+        // This authorization decision uses the real TCP peer, never a
+        // forwarded address: a trusted proxy must not be able to mint a
+        // loopback claim through X-Forwarded-For.
+        let acme_issuer = direct_peer_ip
+            .map(canonical_peer_ip)
             .and_then(|ip| ip.parse::<std::net::IpAddr>().ok())
             .is_some_and(|ip| ip.is_loopback());
 
@@ -632,9 +645,12 @@ impl ControlPlaneTrait for ControlPlaneService {
         // misreport; read it before `into_inner` consumes the request. A
         // dual-stack listener reports IPv4 peers as `::ffff:a.b.c.d`, so it is
         // canonicalised the same way the data plane does it.
-        let peer_ip = request
-            .remote_addr()
-            .map(|addr| canonical_peer_ip(addr.ip()));
+        let peer_ip = crate::grpc::client_ip::resolve_client_ip(
+            request.remote_addr().map(|addr| addr.ip()),
+            request.metadata(),
+            &self.config.grpc_trusted_proxies,
+        )
+        .map(canonical_peer_ip);
         let mut inbound = request.into_inner();
 
         // The first message identifies the agent; refusing to open a stream
@@ -676,10 +692,20 @@ impl ControlPlaneTrait for ControlPlaneService {
 
         let (sender, receiver) =
             mpsc::channel::<ServerCommand>(COMMAND_CHANNEL_CAPACITY);
+        let keepalive_sender = sender.clone();
         let (generation, queued) = self.agents.connect(agent_id, sender).await;
         for command in queued {
             // The registry owns the sender now, so replay through it.
             self.agents.send_command(&agent_id, command).await;
+        }
+        // Issue #174: a proxy in front of the gRPC port closes a stream when
+        // no response bytes arrive for read_timeout. This ack makes the first
+        // heartbeat produce a frame immediately, not only after an admin
+        // command. Old agents do not know the keepalive variant, so only
+        // advertise-capable agents get it.
+        let supports_keepalive = first.supports_server_keepalive;
+        if supports_keepalive {
+            try_send_server_keepalive(&keepalive_sender);
         }
 
         let db = self.db.clone();
@@ -709,42 +735,60 @@ impl ControlPlaneTrait for ControlPlaneService {
             .await;
             record_upstream_health(&db, agent_id, &first.upstream_health).await;
             persist_tunnel_state(&db, agent_id, &first).await;
-            while let Some(mut message) = match inbound.message().await {
-                Ok(Some(message)) => Some(message),
-                Ok(None) => None,
-                Err(err) => {
-                    tracing::debug!(%agent_id, error = %err, "heartbeat stream error");
-                    None
-                },
-            } {
-                if filter_heartbeat_sites(&mut message, &visible) > 0 {
-                    message.blocked_ips_truncated = true;
+            // A tick keeps the response stream warm even when the configured
+            // heartbeat interval is longer than a proxy's read_timeout.
+            let mut keepalive_tick =
+                tokio::time::interval(GRPC_SERVER_KEEPALIVE_INTERVAL);
+            keepalive_tick.set_missed_tick_behavior(
+                tokio::time::MissedTickBehavior::Delay,
+            );
+            loop {
+                tokio::select! {
+                    _ = keepalive_tick.tick(), if supports_keepalive => {
+                        try_send_server_keepalive(&keepalive_sender);
+                    },
+                    inbound_message = inbound.message() => {
+                        let mut message = match inbound_message {
+                            Ok(Some(message)) => message,
+                            Ok(None) => break,
+                            Err(err) => {
+                                tracing::debug!(%agent_id, error = %err, "heartbeat stream error");
+                                break;
+                            },
+                        };
+                        if supports_keepalive {
+                            try_send_server_keepalive(&keepalive_sender);
+                        }
+                        if filter_heartbeat_sites(&mut message, &visible) > 0 {
+                            message.blocked_ips_truncated = true;
+                        }
+                        cache_status
+                            .record_heartbeat(agent_id, &message.site_statuses)
+                            .await;
+                        // Retained before the (awaited, database-bound) persist so the
+                        // node view reflects this heartbeat even if the row update is
+                        // slow or fails.
+                        registry
+                            .record_heartbeat(agent_id, heartbeat_metrics(&message))
+                            .await;
+                        persist_heartbeat(&db, agent_id, &message, &registry, &visible)
+                            .await;
+                        reconcile_agent_config(&db, &registry, agent_id, &message)
+                            .await;
+                        persist_host_samples(&db, agent_id, &message.host_samples)
+                            .await;
+                        persist_blocked_ips(
+                            &db,
+                            agent_id,
+                            &message.blocked_ips,
+                            message.blocked_ips_truncated,
+                        )
+                        .await;
+                        record_upstream_health(&db, agent_id, &message.upstream_health)
+                            .await;
+                        persist_tunnel_state(&db, agent_id, &message).await;
+                    },
                 }
-                cache_status
-                    .record_heartbeat(agent_id, &message.site_statuses)
-                    .await;
-                // Retained before the (awaited, database-bound) persist so the
-                // node view reflects this heartbeat even if the row update is
-                // slow or fails.
-                registry
-                    .record_heartbeat(agent_id, heartbeat_metrics(&message))
-                    .await;
-                persist_heartbeat(&db, agent_id, &message, &registry, &visible)
-                    .await;
-                reconcile_agent_config(&db, &registry, agent_id, &message)
-                    .await;
-                persist_host_samples(&db, agent_id, &message.host_samples)
-                    .await;
-                persist_blocked_ips(
-                    &db,
-                    agent_id,
-                    &message.blocked_ips,
-                    message.blocked_ips_truncated,
-                )
-                .await;
-                record_upstream_health(&db, agent_id, &message.upstream_health)
-                    .await;
-                persist_tunnel_state(&db, agent_id, &message).await;
             }
             mark_offline(&db, agent_id).await;
             registry.disconnect(&agent_id, generation).await;
@@ -976,6 +1020,9 @@ impl ControlPlaneTrait for ControlPlaneService {
                 tracing::warn!(%tunnel_id, error = %err, "cannot build the tunnel policy");
             },
         }
+        // Issue #174: keep the response stream non-idle from the start; the
+        // connector's own heartbeat below gets its ack in the loop.
+        let _ = tx.try_send(Ok(tunnel_keepalive_command()));
         tracing::info!(%tunnel_id, hostname = %hello.hostname, "tunnel connector connected");
 
         // A connector that goes away without closing the stream (host power
@@ -1026,6 +1073,7 @@ impl ControlPlaneTrait for ControlPlaneService {
                                         .filter(tunnel_connector::Column::Id.eq(tunnel_id))
                                         .exec(&db)
                                         .await;
+                                    let _ = tx.try_send(Ok(tunnel_keepalive_command()));
                                 }
                             },
                             _ => break,
@@ -1934,6 +1982,44 @@ fn heartbeat_metrics(message: &AgentHeartbeat) -> HeartbeatMetrics {
         // writer (which also drops 0) consistent — Some(0) never reaches the UI.
         process_rss_bytes: message.process_rss_bytes.filter(|bytes| *bytes > 0),
     }
+}
+
+/// A no-op command whose only purpose is to write a frame on the heartbeat
+/// response stream while it would otherwise be idle (issue #174). A proxy in
+/// front of the gRPC port times the stream out when no response bytes arrive.
+fn server_keepalive_command() -> ServerCommand {
+    ServerCommand {
+        command_id: String::new(),
+        r#type: crate::api::agents::command_type::KEEPALIVE,
+        issued_at: crate::grpc::config::now_timestamp(),
+        payload: Some(
+            pingwaf_proto::control_plane::server_command::Payload::Keepalive(
+                ServerKeepalive {
+                    server_time: crate::grpc::config::now_timestamp(),
+                },
+            ),
+        ),
+    }
+}
+
+/// The same keepalive for the tunnel connector's control stream.
+fn tunnel_keepalive_command() -> TunnelConnectorCommand {
+    TunnelConnectorCommand {
+        kind: Some(
+            pingwaf_proto::control_plane::tunnel_connector_command::Kind::Keepalive(
+                ServerKeepalive {
+                    server_time: crate::grpc::config::now_timestamp(),
+                },
+            ),
+        ),
+    }
+}
+
+/// Sends a heartbeat-stream keepalive without blocking. A full channel
+/// already has response bytes queued for the client, so dropping this frame
+/// cannot cause a read timeout.
+fn try_send_server_keepalive(sender: &mpsc::Sender<ServerCommand>) {
+    let _ = sender.try_send(server_keepalive_command());
 }
 
 /// What a dual-stack listener reports for an IPv4 peer is `::ffff:a.b.c.d`;
@@ -5068,5 +5154,50 @@ mod tests {
         let after = agent_blocked_ip::Entity::find().all(&db).await.unwrap();
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].source, SOURCE_MANUAL);
+    }
+
+    #[test]
+    fn keepalive_commands_carry_the_new_variant_and_stay_below_the_gateway_timeout(
+    ) {
+        let command = server_keepalive_command();
+        assert_eq!(command.r#type, crate::api::agents::command_type::KEEPALIVE);
+        assert!(matches!(
+            &command.payload,
+            Some(
+                pingwaf_proto::control_plane::server_command::Payload::Keepalive(
+                    keepalive
+                )
+            ) if keepalive.server_time.is_some()
+        ));
+
+        let tunnel = tunnel_keepalive_command();
+        assert!(matches!(
+            &tunnel.kind,
+            Some(
+                pingwaf_proto::control_plane::tunnel_connector_command::Kind::Keepalive(
+                    _
+                )
+            )
+        ));
+        assert!(GRPC_SERVER_KEEPALIVE_INTERVAL < Duration::from_secs(60));
+
+        let (sender, mut receiver) = mpsc::channel(1);
+        try_send_server_keepalive(&sender);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(ServerCommand {
+                payload: Some(
+                    pingwaf_proto::control_plane::server_command::Payload::Keepalive(
+                        _
+                    )
+                ),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn old_heartbeat_does_not_advertise_server_keepalive() {
+        assert!(!AgentHeartbeat::default().supports_server_keepalive);
     }
 }

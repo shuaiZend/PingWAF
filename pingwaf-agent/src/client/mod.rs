@@ -1085,6 +1085,7 @@ impl ControlPlaneClient {
                             .collect(),
                     tls_backend: pingap_certificate::TLS_BACKEND.to_string(),
                     pq_available: pingap_certificate::pq_supported(),
+                    supports_server_keepalive: true,
                 };
 
                 if hb_tx.send(hb).await.is_err() {
@@ -1248,6 +1249,9 @@ impl ControlPlaneClient {
                 // heartbeat's pending-log counters.
                 flush_notify.notify_one();
             },
+            // Transport keepalive for proxies in front of the gRPC port: it
+            // carries no command and must not touch any state.
+            Some(proto::server_command::Payload::Keepalive(_)) => {},
             None => {
                 debug!("Received server command with no payload");
             },

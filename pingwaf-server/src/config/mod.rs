@@ -181,6 +181,11 @@ pub struct ServerConfig {
     /// plaintext and marks the deployment degraded.
     #[serde(default)]
     pub grpc_tls_mode: GrpcTlsMode,
+    /// CIDRs (or single addresses) of gRPC-layer proxies allowed to supply
+    /// the agent's client address via `X-Forwarded-For` / `X-Real-IP`.
+    /// Empty by default: forwarding headers are never trusted.
+    #[serde(default)]
+    pub grpc_trusted_proxies: Vec<String>,
     /// Path to the embedded data plane's `acme_state.toml` (all-in-one
     /// only). The control plane syncs the PEMs the data plane's ACME task
     /// issued from this file into `site_certificates`, so every agent can
@@ -293,6 +298,7 @@ impl Default for ServerConfig {
             grpc_tls_cert: None,
             grpc_tls_key: None,
             grpc_tls_mode: GrpcTlsMode::default(),
+            grpc_trusted_proxies: Vec::new(),
             acme_state_path: None,
             jwt_secret: DEFAULT_JWT_SECRET.to_string(),
             jwt_expiration_hours: DEFAULT_JWT_EXPIRATION_HOURS,
@@ -354,6 +360,13 @@ impl ServerConfig {
         }
         if let Ok(value) = std::env::var("PINGWAF_GRPC_TLS_MODE") {
             config.grpc_tls_mode = GrpcTlsMode::from_env_value(&value);
+        }
+        if let Ok(value) = std::env::var("PINGWAF_GRPC_TRUSTED_PROXIES") {
+            config.grpc_trusted_proxies = value
+                .split(',')
+                .map(|entry| entry.trim().to_string())
+                .filter(|entry| !entry.is_empty())
+                .collect();
         }
         if let Ok(value) = std::env::var("PINGWAF_ACME_STATE") {
             config.acme_state_path = non_empty_env(&value);
@@ -460,6 +473,10 @@ impl ServerConfig {
             !self.grpc_addr.trim().is_empty(),
             "grpc_addr must not be empty"
         );
+        crate::grpc::client_ip::validate_trusted_proxies(
+            &self.grpc_trusted_proxies,
+        )
+        .map_err(|message| anyhow::anyhow!(message))?;
         anyhow::ensure!(
             self.jwt_secret.trim().len() >= 16,
             "jwt_secret must be at least 16 characters long"
