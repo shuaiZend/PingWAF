@@ -187,6 +187,10 @@ describe('OidcPanel contract', () => {
     expect(src).toContain('OIDC_SECRET_MASK')
   })
 
+  it('sends auth_mode when saving so both mode is not dropped', () => {
+    expect(src).toContain('auth_mode: payload.auth_mode')
+  })
+
   it('can drop a stored secret: an emptied field sends "" instead of the mask', () => {
     // Without this a cookie_secret could never be replaced by leaving the
     // field blank.

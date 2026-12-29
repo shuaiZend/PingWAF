@@ -221,6 +221,7 @@ export function OidcPanel() {
         claims_to_headers: claims.filter(
           (row) => row.claim.trim() !== '' && row.header.trim() !== '',
         ),
+        auth_mode: payload.auth_mode,
         access_mode: payload.access_mode,
         access_rules: cleanedRules,
         ...normalizePathScope(payload.path ?? '', payload.match_type ?? 'prefix'),
