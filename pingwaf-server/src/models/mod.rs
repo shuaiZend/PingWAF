@@ -91,7 +91,7 @@ pub use control_plane_boots::control_plane_boots as control_plane_boot;
 pub use control_plane_stops::control_plane_stops as control_plane_stop;
 pub use control_plane_tls::{
     control_plane_certificates as control_plane_certificate,
-    source as tls_source,
+    purpose as tls_purpose, source as tls_source,
 };
 pub use host_samples::host_samples as host_sample;
 pub use instance_settings::instance_settings as instance_setting;

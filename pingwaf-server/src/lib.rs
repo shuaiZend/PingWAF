@@ -24,6 +24,7 @@ pub mod defaults;
 pub mod es;
 pub mod frontend;
 pub mod grpc;
+pub mod grpc_tls;
 pub mod mcp;
 pub mod migration;
 pub mod models;
@@ -376,68 +377,33 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
         .http2_keepalive_interval(Some(Duration::from_secs(20)))
         .http2_keepalive_timeout(Some(Duration::from_secs(10)));
     if shared_config.grpc_tls_enabled() {
-        match (&shared_config.grpc_tls_cert, &shared_config.grpc_tls_key) {
-            (Some(cert_path), Some(key_path)) => {
-                let cert =
-                    std::fs::read_to_string(cert_path).map_err(|err| {
-                        anyhow::anyhow!(
-                        "failed to read gRPC TLS certificate {cert_path}: {err}"
-                    )
-                    })?;
-                let key = std::fs::read_to_string(key_path).map_err(|err| {
-                    anyhow::anyhow!(
-                        "failed to read gRPC TLS key {key_path}: {err}"
-                    )
-                })?;
-                grpc_builder = configure_grpc_tls(grpc_builder, &cert, &key)?;
-                tracing::info!(
-                    %grpc_addr,
-                    "gRPC control plane listening (TLS, configured certificate)"
-                );
-            },
-            (None, None) => {
-                // Default TLS mode without explicit certificate files: serve the
-                // certificate the console uses, generating a self-signed pair on
-                // first boot. Agents pin it through `server_ca_cert` (or the CA
-                // the all-in-one mode injects inline).
-                let row = match api::system_tls::load_active_certificate(&state)
-                    .await
-                {
-                    Ok(Some(row)) => Some(row),
-                    Ok(None) => None,
-                    Err(err) => {
-                        // A stored certificate that cannot be loaded must not
-                        // take the control plane down: a fresh self-signed
-                        // pair replaces it (the old row stays for inspection).
-                        tracing::error!(
-                            error = %err,
-                            "the stored control plane certificate could not \
-                             be loaded for gRPC, falling back to a self-signed one"
-                        );
-                        None
-                    },
-                };
-                let row = match row {
-                    Some(row) => row,
-                    None => {
-                        api::system_tls::bootstrap_self_signed(&state).await?
-                    },
-                };
-                let source = row.source.clone();
+        match crate::grpc_tls::serving_certificate(&shared_config, &db).await? {
+            Some(material) => {
+                let source = material.info.source.clone();
                 grpc_builder = configure_grpc_tls(
                     grpc_builder,
-                    &row.cert_pem,
-                    &row.key_pem,
+                    &material.info.cert_pem,
+                    &material.key_pem,
                 )?;
-                tracing::info!(
-                    %grpc_addr,
-                    certificate_source = %source,
-                    "gRPC control plane listening (TLS)"
-                );
+                if shared_config.grpc_tls_cert.is_some() {
+                    tracing::info!(
+                        %grpc_addr,
+                        certificate_source = %source,
+                        "gRPC control plane listening (TLS, configured certificate)"
+                    );
+                } else {
+                    tracing::info!(
+                        %grpc_addr,
+                        certificate_source = %source,
+                        "gRPC control plane listening (TLS)"
+                    );
+                }
             },
-            _ => {
+            None => {
+                // `serving_certificate` only returns `None` when TLS is
+                // disabled, which this branch already checked.
                 return Err(anyhow::anyhow!(
-                    "grpc_tls_cert and grpc_tls_key must be configured together"
+                    "gRPC TLS is enabled but no certificate could be resolved"
                 ));
             },
         }
@@ -838,85 +804,56 @@ pub async fn bootstrap_and_seed_api_key(
     seed_bootstrap_api_key(&db).await
 }
 
-/// Resolves the CA PEM the embedded agent pins for the local gRPC listener.
+/// TLS trust details the embedded agent needs for the local gRPC listener.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddedAgentTls {
+    /// Trust anchor to pin when the listener serves a self-signed certificate;
+    /// `None` for a publicly trusted chain.
+    pub server_ca_pem: Option<String>,
+    /// Verification name when dialling loopback is not covered by a SAN.
+    pub server_tls_name: Option<String>,
+}
+
+/// Resolves the TLS trust material the embedded agent uses for the local gRPC
+/// listener.
 ///
-/// All-in-one mode serves gRPC over TLS by default with the certificate the
-/// console uses, so the agent needs that certificate as its trust anchor.
-/// Explicit certificate files win; otherwise the stored control plane
-/// certificate is used, generating (and persisting) a self-signed pair on
-/// first boot — `start_server` later picks the same row up. Returns `None`
-/// when the gRPC listener runs without TLS.
-pub async fn embedded_agent_ca_pem(
+/// All-in-one mode serves gRPC over TLS by default. The listener's certificate
+/// is independent from the dashboard HTTPS certificate: explicit certificate
+/// files win, otherwise the stored gRPC certificate is used (generating and
+/// persisting a self-signed pair on first boot — `start_server` later picks the
+/// same row up). Returns `None` when the gRPC listener runs without TLS.
+pub async fn embedded_agent_tls(
     config: &ServerConfig,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<Option<EmbeddedAgentTls>> {
     if !config.grpc_tls_enabled() {
         return Ok(None);
     }
-    if let Some(cert_path) = &config.grpc_tls_cert {
-        let pem = std::fs::read_to_string(cert_path).map_err(|err| {
-            anyhow::anyhow!(
-                "failed to read gRPC TLS certificate {cert_path}: {err}"
-            )
-        })?;
-        return Ok(Some(pem));
-    }
 
-    let mut opts = ConnectOptions::new(config.db_url.as_str());
-    opts.max_connections(2).sqlx_logging(false);
-    let db = Database::connect(opts).await.map_err(|err| {
-        anyhow::anyhow!("bootstrap: failed to connect to PostgreSQL: {err}")
-    })?;
-
-    use crate::models::{control_plane_certificate, tls_source};
-    use sea_orm::{
-        ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder,
-        Set,
-    };
-
-    match control_plane_certificate::Entity::find()
-        .filter(control_plane_certificate::Column::IsActive.eq(true))
-        .order_by_desc(control_plane_certificate::Column::CreatedAt)
-        .one(&db)
-        .await?
+    let info = if let Some(info) =
+        crate::grpc_tls::configured_certificate_info(config)?
     {
-        Some(row) => Ok(Some(row.cert_pem)),
-        None => {
-            let sans = config.effective_tls_sans();
-            let material = crate::pki::tls::generate_self_signed(
-                config::DEFAULT_TLS_COMMON_NAME,
-                &sans,
-                crate::api::system_tls::DEFAULT_SELF_SIGNED_DAYS,
-            )
-            .map_err(|err| anyhow::anyhow!("{err}"))?;
-            let key_pem = material.key_pem.clone().ok_or_else(|| {
-                anyhow::anyhow!("the generated key is missing")
-            })?;
-            let meta = &material.meta;
-            control_plane_certificate::ActiveModel {
-                id: Set(uuid::Uuid::new_v4()),
-                source: Set(tls_source::SELF_SIGNED.to_string()),
-                cert_pem: Set(material.cert_pem.clone()),
-                key_pem: Set(key_pem),
-                subject_dn: Set(meta.subject_dn.clone()),
-                common_name: Set(meta.common_name.clone()),
-                sans: Set(serde_json::json!(sans)),
-                serial: Set(meta.serial.clone()),
-                fingerprint_sha256: Set(meta.fingerprint_sha256.clone()),
-                not_before: Set(crate::api::mtls::to_utc(meta.not_before)),
-                not_after: Set(crate::api::mtls::to_utc(meta.not_after)),
-                is_active: Set(true),
-                created_by: Set(None),
-                created_at: Set(chrono::Utc::now()),
-            }
-            .insert(&db)
-            .await?;
-            tracing::info!(
-                "generated the first self-signed control plane certificate \
-                 (all-in-one bootstrap)"
-            );
-            Ok(Some(material.cert_pem))
-        },
-    }
+        info
+    } else {
+        let mut opts = ConnectOptions::new(config.db_url.as_str());
+        opts.max_connections(2).sqlx_logging(false);
+        let db = Database::connect(opts).await.map_err(|err| {
+            anyhow::anyhow!("bootstrap: failed to connect to PostgreSQL: {err}")
+        })?;
+        crate::grpc_tls::serving_certificate_info(config, &db)
+            .await?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "gRPC TLS is enabled but no certificate could be resolved"
+                )
+            })?
+    };
+    let self_signed = info.source == crate::models::tls_source::SELF_SIGNED;
+    let server_tls_name =
+        crate::grpc_tls::verification_name_for_host("127.0.0.1", &info);
+    Ok(Some(EmbeddedAgentTls {
+        server_ca_pem: self_signed.then(|| info.cert_pem.clone()),
+        server_tls_name,
+    }))
 }
 
 use crate::api::keys::BOOTSTRAP_KEY_NAME;

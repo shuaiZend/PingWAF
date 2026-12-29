@@ -1451,7 +1451,7 @@ key. An explicitly configured secret always wins.
 1. Generate an API key: **Platform → API keys → Create**
 2. Install the agent on the edge server:
    ```bash
-   pingwaf agent --server-url https://control-plane:9090 --server-ca-cert /var/lib/pingwaf/data/grpc-ca.pem --api-key YOUR_KEY
+   pingwaf agent --server-url https://control-plane:9090 --server-ca-cert /etc/pingwaf/grpc-ca.pem --api-key YOUR_KEY
    ```
 3. The agent appears automatically in **Agents**
 
@@ -1582,25 +1582,34 @@ that installs and starts the node:
   reach the control plane through a different host or port. It must be a bare
   `http(s)://host[:port]`; anything else is refused before a command is built.
 
-The generated command adapts to the certificate the control plane serves on its
-gRPC port (the same certificate as the console listener):
+The generated command adapts to the certificate the control plane's gRPC
+listener actually serves: explicit `grpc_tls_cert` / `grpc_tls_key` files when
+configured, otherwise the dedicated stored gRPC certificate. That certificate is
+independent from the dashboard HTTPS certificate:
 
-- **Self-signed** (the default until a certificate is uploaded): the command is
-  a multi-line block that first writes the trust anchor to
-  `/tmp/pingwaf-cp-ca.pem` and then passes `--server-ca-cert`, so it works on a
-  fresh host with no extra flags. The dialog also offers **Download CA
-  certificate** for a manual or scripted install.
-- **Uploaded**: treated as a publicly trusted chain, so the command stays a
-  one-liner and nothing is pinned (pinning an uploaded leaf would break the node
-  at renewal).
+- **Self-signed** (the default generated gRPC certificate, or a self-signed
+  explicit `grpc_tls_cert`): the command is a multi-line block that first writes
+  the trust anchor to `/tmp/pingwaf-cp-ca.pem` and then passes
+  `--server-ca-cert`, so it works on a fresh host with no extra flags. The
+  dialog also offers **Download CA certificate** for a manual or scripted
+  install.
+- **Uploaded** (a publicly trusted chain in an explicit `grpc_tls_cert` file):
+  treated as publicly trusted, so the command stays a one-liner and nothing is
+  pinned (pinning an uploaded leaf would break the node at renewal).
 - When the address is not one of the certificate's SANs, the command adds
   `--server-tls-name <san>` automatically and the dialog says which name is
   used. If the certificate names no DNS host at all, the dialog shows a warning
   instead — upload a certificate covering the host, or dial a name it carries.
 
-Replace the control-plane certificate only with re-enrolment in mind: nodes pin
-the self-signed anchor, so a new pair (Settings → Control plane HTTPS) requires
-running the newly generated command on each node.
+Changing the dashboard certificate under **Settings → Control plane HTTPS** does
+not rotate the gRPC certificate and does not invalidate enrolled nodes. To
+rotate the gRPC certificate itself, configure explicit `grpc_tls_cert` /
+`grpc_tls_key` files and restart, or clear the stored gRPC certificate so the
+next boot generates a fresh self-signed pair — existing nodes then need the
+newly generated enrollment command (or the new CA). If the stored gRPC
+certificate is corrupt (its certificate and private key do not match), startup
+fails rather than silently replacing the trust anchor; repair the row or
+configure explicit `grpc_tls_cert` / `grpc_tls_key` files.
 
 ### gRPC behind a reverse proxy
 

@@ -319,8 +319,8 @@ Examples:
 
   # One line, unattended: a node as an agent pointing at the control plane
   # (the control plane serves gRPC over TLS by default — use https:// and
-  # download its CA from Settings -> Control plane HTTPS, then set it in
-  # /etc/pingwaf/pingwaf.toml as agent.server_ca_cert)
+  # download the agent certificate from Settings -> Control plane HTTPS ->
+  # Download agent certificate, then set it in agent.server_ca_cert)
   curl -fsSL https://raw.githubusercontent.com/shuaiZend/PingWAF/main/install.sh \
     | bash -s -- --mode agent --server-url https://10.0.0.1:9090 --api-key pwk_xxx
 
@@ -786,9 +786,9 @@ print_plan_summary() {
         fi
         echo "  control:     ${effective_url}${url_source}"
         if [[ -n "$SERVER_CA_CERT" ]]; then
-            echo "  control CA:  ${SERVER_CA_CERT} -> ${CONFIG_DIR}/grpc-ca.pem"
+            echo "  gRPC CA:     ${SERVER_CA_CERT} -> ${CONFIG_DIR}/grpc-ca.pem"
         else
-            echo "  control CA:  none (bundled webpki roots)"
+            echo "  gRPC CA:     none (bundled webpki roots)"
         fi
         echo "  tls name:    ${SERVER_TLS_NAME:-URL host}"
         echo "  api key:     ${api_key_state}"
@@ -945,12 +945,12 @@ if [[ "$MODE" == "agent" || "$MODE" == "tunnel" ]]; then
         else
             warn "Plain http:// to ${_cp_host} fails against a default control plane: the gRPC port serves TLS, so the agent only reports an opaque h2 protocol error."
             warn "  Symptom: journalctl -u pingwaf shows 'Connection to control plane failed' with FRAME_SIZE_ERROR."
-            warn "  Fix:     reinstall with --server-url https://${_cp_host}:9090 --server-ca-cert <control-plane.pem> (add --server-tls-name <SAN> when the certificate does not name ${_cp_host})."
+            warn "  Fix:     reinstall with --server-url https://${_cp_host}:9090 --server-ca-cert <grpc-ca.pem> (add --server-tls-name <SAN> when the certificate does not name ${_cp_host})."
             warn "  Verify:  openssl s_client -connect ${_cp_host}:9090 -servername ${_cp_host} -alpn h2"
         fi
     fi
     if [[ -n "$SERVER_CA_CERT" && ! -r "$SERVER_CA_CERT" ]]; then
-        fatal "--server-ca-cert ${SERVER_CA_CERT} is not readable. Download the control plane certificate (Settings -> Control plane HTTPS) and point this option at the PEM file."
+        fatal "--server-ca-cert ${SERVER_CA_CERT} is not readable. Download the agent certificate (Settings -> Control plane HTTPS -> Download agent certificate) and point this option at the PEM file."
     fi
     if [[ -n "$SERVER_TLS_NAME" && -z "$SERVER_CA_CERT" ]]; then
         warn "--server-tls-name only changes certificate verification; the control plane's CA still has to be trusted (use --server-ca-cert)."
@@ -1525,9 +1525,10 @@ db_url = "$(toml_string "$DB_URL")"
 # --listen-public was given, which only remote agents need.
 admin_addr = "${admin_addr}"
 grpc_addr = "${grpc_addr}"
-# gRPC control plane TLS: "tls" (default) serves agents over TLS, reusing the
-# dashboard certificate — self-signed on first boot unless grpc_tls_cert/key
-# are configured. "off" serves plaintext and is logged as degraded.
+# gRPC control plane TLS: "tls" (default) serves agents over TLS with an
+# independent self-signed certificate generated on first boot unless
+# grpc_tls_cert/key are configured. Rotating the dashboard certificate does
+# not change it. "off" serves plaintext and is logged as degraded.
 # grpc_tls_mode = "tls"
 # Dashboard + REST API over HTTPS (passkeys require a secure origin).
 # A self-signed certificate is generated on first boot; upload a real one in

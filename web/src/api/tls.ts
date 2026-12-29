@@ -17,9 +17,13 @@ import type {
 export const tlsApi = {
   getStatus: () => apiClient.get<TlsStatusView>('/system/tls'),
 
-  /** Serves the certificate currently in use, chain included. */
+  /** Serves the console certificate currently in use, chain included. */
   downloadCertificate: () =>
     apiClient.get<string>('/system/tls/certificate'),
+
+  /** Serves the certificate the agent-facing gRPC listener uses. */
+  downloadGrpcCertificate: () =>
+    apiClient.get<string>('/system/tls/grpc-certificate'),
 
   uploadCertificate: (data: UploadControlPlaneCertificateRequest) =>
     apiClient.put<TlsStatusView>('/system/tls/certificate', data),

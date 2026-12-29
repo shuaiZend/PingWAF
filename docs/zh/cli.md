@@ -56,7 +56,7 @@ pingwaf-agent --server-url https://control-plane:9090 --api-key KEY
 | `--grpc-addr` | `PINGWAF_GRPC_ADDR` | `0.0.0.0:9090` | gRPC 监听（server/all-in-one）或连接（agent）地址 |
 | `--grpc-tls-cert` | `PINGWAF_GRPC_TLS_CERT` | — | gRPC 控制面的 PEM 证书链；Agent 此后经 `https://` 连接 |
 | `--grpc-tls-key` | `PINGWAF_GRPC_TLS_KEY` | — | `--grpc-tls-cert` 的 PEM 私钥 |
-| `--grpc-tls-mode` | `PINGWAF_GRPC_TLS_MODE` | `tls` | `tls` 使用已配置的证书，缺省时使用自签控制面证书；`off` 提供明文（降级） |
+| `--grpc-tls-mode` | `PINGWAF_GRPC_TLS_MODE` | `tls` | `tls` 使用已配置的证书，缺省时使用独立自签 gRPC 证书（持久化于数据库，与控制台 HTTPS 证书分离）；`off` 提供明文（降级） |
 | `--tls-enabled` | `PINGWAF_TLS_ENABLED` | `true` | 控制台与 REST API 以 TLS 提供服务；首次启动生成自签名证书。置于 TLS 终止代理之后时设 `false` |
 | `--tls-sans` | `PINGWAF_TLS_SANS` | *（空）* | 生成的自签名证书的 SAN 列表（DNS 名与 IP，逗号分隔） |
 | `--public-host` | `PINGWAF_PUBLIC_HOST` | *（未设置）* | 控制台对外访问的主机名（可带端口）；写死到 HTTP→HTTPS 跳转目标中，取代客户端的 `Host` 头 |

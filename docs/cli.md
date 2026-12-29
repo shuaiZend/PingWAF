@@ -137,7 +137,7 @@ variable.
 | `--grpc-addr` | `PINGWAF_GRPC_ADDR` | `0.0.0.0:9090` | gRPC listen (server/all-in-one) or connect (agent) address |
 | `--grpc-tls-cert` | `PINGWAF_GRPC_TLS_CERT` | — | PEM certificate chain for the gRPC control plane; agents then connect via `https://` |
 | `--grpc-tls-key` | `PINGWAF_GRPC_TLS_KEY` | — | PEM private key for `--grpc-tls-cert` |
-| `--grpc-tls-mode` | `PINGWAF_GRPC_TLS_MODE` | `tls` | `tls` serves the configured certificate or, absent one, the self-signed control-plane certificate; `off` serves plaintext (degraded) |
+| `--grpc-tls-mode` | `PINGWAF_GRPC_TLS_MODE` | `tls` | `tls` serves the configured certificate or, absent one, an independent self-signed gRPC certificate stored in the database; `off` serves plaintext (degraded) |
 | `--tls-enabled` | `PINGWAF_TLS_ENABLED` | `true` | Serve the dashboard and REST API over TLS; a self-signed certificate is generated on first boot. Set `false` behind a TLS-terminating proxy |
 | `--tls-sans` | `PINGWAF_TLS_SANS` | *(empty)* | Comma-separated SANs (DNS names and IP addresses) of the generated self-signed certificate |
 | `--public-host` | `PINGWAF_PUBLIC_HOST` | *(unset)* | Host (optionally with port) the dashboard is reached under; pinned into the HTTP→HTTPS redirect target instead of the client's `Host` header |

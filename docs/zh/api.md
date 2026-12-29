@@ -680,3 +680,16 @@ curl -k -H "Authorization: Bearer $TOKEN" \
 以及 JSON-RPC 批量调用；通知返回 `202 Accepted`。
 
 `/mcp` 挂在根路由上，因此 9080 的自保护栈（访问日志、IP 白名单、WAF）同样作用于它。
+
+## Control-plane certificate & Agent enrollment（控制面证书与 Agent 注册）
+
+> 完整英文原文见 [`docs/api.md`](../api.md#control-plane-certificate) 与 [`POST /agents/enroll`](../api.md#post-agentsenroll)。
+
+- **`GET /system/tls`** 响应新增 `grpc_tls_enabled`（gRPC listener 是否启用 TLS）；`GET /system/tls/certificate` 下载控制台 HTTPS 证书。
+- **`GET /system/tls/grpc-certificate`** 下载 Agent 使用的 gRPC 证书（PEM）：显式配置 `grpc_tls_cert` 时返回该文件内容，否则返回存储的 `purpose = 'grpc'` 证书；`grpc_tls_mode = "off"` 时返回 `404`。
+- **`POST /agents/enroll`**：
+  - `server_url` 必须是裸 `http(s)://host[:port]`（默认端口 `9090`），且 scheme 必须与 `grpc_tls_mode` 一致：TLS 开启仅接受 `https://`，关闭仅接受 `http://`；不一致返回 `400` 且不会自动改写。
+  - `certificate_source` 取值为 `self_signed`（仅证书自签名验证通过的可固定证书）、`uploaded`（公共链/未确认自签，不固定）、`disabled`（gRPC TLS 已关闭，明文命令）或 `unknown`。
+  - 安装命令基于 gRPC listener 实际提供的证书；更换控制台 HTTPS 证书不会更换 gRPC 证书或使已注册节点失效。
+  - 已有 active `grpc` 证书但证书/私钥校验失败时启动失败，不会静默生成新信任根；显式证书文件在启动时加载，替换文件后需重启控制面。
+  - 配置恢复若包含不同的 active gRPC 证书会给出警告：需重启所有控制面副本，并重新注册固定旧证书的节点。

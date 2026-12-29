@@ -183,6 +183,20 @@ pub fn parse_sans(cert_pem: &str) -> Result<Vec<String>, MtlsError> {
     Ok(sans)
 }
 
+/// Whether the PEM leaf is cryptographically self-signed.
+///
+/// A matching subject and issuer only proves the certificate is self-issued;
+/// the signature must also verify under the certificate's own public key before
+/// it is safe to pin it as a trust anchor.
+pub fn is_self_signed(cert_pem: &str) -> Result<bool, MtlsError> {
+    let block = parse_pem_block(cert_pem)?;
+    let cert = parse_x509(&block)?;
+    if cert.subject() != cert.issuer() {
+        return Ok(false);
+    }
+    Ok(cert.verify_signature(None).is_ok())
+}
+
 /// Metadata for an uploaded certificate, plus the SANs the dashboard shows.
 pub fn describe(cert_pem: &str) -> Result<(CertMeta, Vec<String>), MtlsError> {
     Ok((parse_cert_meta(cert_pem)?, parse_sans(cert_pem)?))

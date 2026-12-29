@@ -311,6 +311,122 @@ fn merge_unified_auth_secrets(
     Ok(())
 }
 
+fn certificate_purpose(row: &Value) -> Option<&str> {
+    row.get("purpose").and_then(Value::as_str)
+}
+
+/// Fills the purpose of snapshot rows captured before `purpose` existed and
+/// rejects unknown values so restore cannot create unusable certificate rows.
+fn normalize_certificate_purpose(row: &mut Value) -> Result<(), DbErr> {
+    if row.get("purpose").is_none_or(Value::is_null) {
+        row["purpose"] = json!(crate::models::tls_purpose::CONSOLE);
+    }
+    let purpose = row.get("purpose").and_then(Value::as_str);
+    if !matches!(
+        purpose,
+        Some(crate::models::tls_purpose::CONSOLE)
+            | Some(crate::models::tls_purpose::GRPC)
+    ) {
+        return Err(DbErr::Custom(
+            "control_plane_certificates.purpose must be console or grpc".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn newest_active_grpc_fingerprint(rows: &[Value]) -> Option<String> {
+    rows.iter()
+        .filter(|row| {
+            certificate_purpose(row) == Some(crate::models::tls_purpose::GRPC)
+                && row.get("is_active").and_then(Value::as_bool) == Some(true)
+        })
+        .max_by(|left, right| {
+            let left_at = left
+                .get("created_at")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let right_at = right
+                .get("created_at")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            left_at.cmp(right_at)
+        })
+        .and_then(|row| row.get("fingerprint_sha256"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// Keeps the gRPC trust anchor continuous across config restore.
+///
+/// Older snapshots have no gRPC-purpose rows, so preserve the live gRPC rows
+/// instead of deleting them. A snapshot that carries a different active gRPC
+/// certificate is allowed (a backup restores its deployment state), but an
+/// operator warning calls out the trust-anchor change and required re-enrollment.
+fn reconcile_control_plane_certificates(
+    merged: &mut Vec<Value>,
+    live_rows: &[Value],
+    warnings: &mut Vec<String>,
+) {
+    let has_grpc = merged.iter().any(|row| {
+        certificate_purpose(row) == Some(crate::models::tls_purpose::GRPC)
+    });
+    if !has_grpc {
+        let live_grpc: Vec<Value> = live_rows
+            .iter()
+            .filter(|row| {
+                certificate_purpose(row)
+                    == Some(crate::models::tls_purpose::GRPC)
+            })
+            .cloned()
+            .collect();
+        if !live_grpc.is_empty() {
+            warnings.push(
+                "control_plane_certificates: snapshot has no gRPC \
+                 certificate; preserved the live gRPC certificate"
+                    .to_string(),
+            );
+            merged.extend(live_grpc);
+        }
+        return;
+    }
+
+    let Some(restored_fingerprint) = newest_active_grpc_fingerprint(merged)
+    else {
+        let live_active: Vec<Value> = live_rows
+            .iter()
+            .filter(|row| {
+                certificate_purpose(row)
+                    == Some(crate::models::tls_purpose::GRPC)
+                    && row.get("is_active").and_then(Value::as_bool)
+                        == Some(true)
+            })
+            .cloned()
+            .collect();
+        if !live_active.is_empty() {
+            warnings.push(
+                "control_plane_certificates: snapshot has no active gRPC \
+                 certificate; preserved the live active gRPC certificate"
+                    .to_string(),
+            );
+            merged.extend(live_active);
+        }
+        return;
+    };
+    let Some(live_fingerprint) = newest_active_grpc_fingerprint(live_rows)
+    else {
+        return;
+    };
+    if restored_fingerprint != live_fingerprint {
+        warnings.push(
+            "control_plane_certificates: restoring a different gRPC \
+             certificate replaces the listener trust anchor on the next \
+             restart; agents pinning the previous certificate must be \
+             re-enrolled"
+                .to_string(),
+        );
+    }
+}
+
 async fn merge_row<C: ConnectionTrait>(
     db: &C,
     spec: &TableSpec,
@@ -377,6 +493,9 @@ async fn merge_row<C: ConnectionTrait>(
     merge_shallow(&mut merged, &row);
     if spec.name == "instance_settings" {
         merge_unified_auth_secrets(base, &mut merged)?;
+    }
+    if spec.name == "control_plane_certificates" {
+        normalize_certificate_purpose(&mut merged)?;
     }
     for (field, info) in columns {
         if merged.get(field).is_none() && schema == 1 {
@@ -1156,6 +1275,13 @@ async fn prepare_restore_inner<C: ConnectionTrait>(
                     .cloned(),
             );
         }
+        if spec.name == "control_plane_certificates" {
+            reconcile_control_plane_certificates(
+                &mut merged,
+                &live_rows,
+                &mut warnings,
+            );
+        }
         let change = compute_change(spec, &live_rows, &merged);
         prepared.push(PreparedTable {
             spec,
@@ -1807,5 +1933,146 @@ mod tests {
             site.get(&site_id).map(String::as_str),
             Some(site_id.to_string().as_str())
         );
+    }
+
+    fn control_certificate_row(
+        purpose: Option<&str>,
+        fingerprint: &str,
+        active: bool,
+        created_at: &str,
+    ) -> Value {
+        let mut row = json!({
+            "id": Uuid::new_v4().to_string(),
+            "source": "self_signed",
+            "cert_pem": format!("CERT-{fingerprint}"),
+            "key_pem": "KEY",
+            "subject_dn": "CN=test",
+            "common_name": "test",
+            "sans": [],
+            "serial": "01",
+            "fingerprint_sha256": fingerprint,
+            "not_before": created_at,
+            "not_after": created_at,
+            "is_active": active,
+            "created_by": null,
+            "created_at": created_at,
+        });
+        if let Some(purpose) = purpose {
+            row["purpose"] = json!(purpose);
+        }
+        row
+    }
+
+    #[test]
+    fn legacy_certificate_rows_default_to_console_and_unknown_purposes_fail() {
+        let mut legacy = control_certificate_row(
+            None,
+            "legacy",
+            true,
+            "2026-01-01T00:00:00Z",
+        );
+        normalize_certificate_purpose(&mut legacy).unwrap();
+        assert_eq!(legacy["purpose"], json!("console"));
+
+        let mut invalid = control_certificate_row(
+            Some("other"),
+            "invalid",
+            true,
+            "2026-01-01T00:00:00Z",
+        );
+        assert!(normalize_certificate_purpose(&mut invalid).is_err());
+    }
+
+    #[test]
+    fn restoring_control_plane_certificates_preserves_or_warns_about_grpc_trust(
+    ) {
+        let console = control_certificate_row(
+            Some("console"),
+            "console-a",
+            true,
+            "2026-01-01T00:00:00Z",
+        );
+        let live_grpc = control_certificate_row(
+            Some("grpc"),
+            "grpc-live",
+            true,
+            "2026-01-02T00:00:00Z",
+        );
+
+        // 1. New snapshot already carries console + grpc: nothing is injected.
+        let mut merged = vec![
+            console.clone(),
+            control_certificate_row(
+                Some("grpc"),
+                "grpc-live",
+                true,
+                "2026-01-02T00:00:00Z",
+            ),
+        ];
+        let mut warnings = Vec::new();
+        reconcile_control_plane_certificates(
+            &mut merged,
+            &[console.clone(), live_grpc.clone()],
+            &mut warnings,
+        );
+        assert_eq!(merged.len(), 2);
+        assert!(warnings.is_empty());
+
+        // 2. Old snapshot has only console, live has grpc: preserve live gRPC.
+        let mut merged = vec![console.clone()];
+        let mut warnings = Vec::new();
+        reconcile_control_plane_certificates(
+            &mut merged,
+            &[console.clone(), live_grpc.clone()],
+            &mut warnings,
+        );
+        assert_eq!(merged.len(), 2);
+        assert!(merged.iter().any(|row| row["purpose"] == "grpc"
+            && row["fingerprint_sha256"] == "grpc-live"));
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("preserved the live gRPC certificate"));
+
+        // 3. Old snapshot has only console and live has no grpc: unchanged.
+        let mut merged = vec![console.clone()];
+        let mut warnings = Vec::new();
+        reconcile_control_plane_certificates(
+            &mut merged,
+            std::slice::from_ref(&console),
+            &mut warnings,
+        );
+        assert_eq!(merged.len(), 1);
+        assert!(warnings.is_empty());
+
+        // 4. New snapshot carries a different grpc certificate: restore it, but
+        // warn that the trust anchor changes on restart and nodes must re-enroll.
+        let mut merged = vec![
+            console,
+            control_certificate_row(
+                Some("grpc"),
+                "grpc-backup",
+                true,
+                "2026-01-03T00:00:00Z",
+            ),
+        ];
+        let mut warnings = Vec::new();
+        reconcile_control_plane_certificates(
+            &mut merged,
+            &[
+                control_certificate_row(
+                    Some("console"),
+                    "console-a",
+                    true,
+                    "2026-01-01T00:00:00Z",
+                ),
+                live_grpc,
+            ],
+            &mut warnings,
+        );
+        assert_eq!(merged.len(), 2);
+        assert!(merged.iter().any(|row| row["purpose"] == "grpc"
+            && row["fingerprint_sha256"] == "grpc-backup"));
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("different gRPC certificate"));
+        assert!(warnings[0].contains("re-enrolled"));
     }
 }

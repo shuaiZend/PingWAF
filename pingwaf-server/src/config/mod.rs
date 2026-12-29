@@ -53,8 +53,9 @@ pub const DEFAULT_TLS_COMMON_NAME: &str = "PingWAF Control Plane";
 )]
 pub enum GrpcTlsMode {
     /// TLS is on (the default): an explicitly configured certificate if one
-    /// is set, otherwise the control plane's stored certificate — generated
-    /// self-signed on first boot. Agents connect with `https://` URLs.
+    /// is set, otherwise the independent gRPC certificate stored in the
+    /// database and generated self-signed on first boot. Agents connect with
+    /// `https://` URLs.
     #[default]
     #[serde(rename = "tls")]
     Tls,
@@ -168,16 +169,17 @@ pub struct ServerConfig {
     pub grpc_addr: String,
     /// Optional PEM certificate enabling TLS on the gRPC listener. Both this
     /// and `grpc_tls_key` must be set; agents then connect with `https://`
-    /// URLs. When absent, TLS (the default mode) reuses the control plane's
-    /// stored certificate.
+    /// URLs. When absent, TLS (the default mode) uses the listener's own
+    /// persisted self-signed certificate, independent from the console
+    /// HTTPS certificate.
     #[serde(default)]
     pub grpc_tls_cert: Option<String>,
     /// Optional PEM private key for `grpc_tls_cert`.
     #[serde(default)]
     pub grpc_tls_key: Option<String>,
     /// Transport security of the gRPC listener: `tls` (the default) serves
-    /// the explicitly configured certificate or, absent one, the control
-    /// plane's stored certificate (self-signed on first boot); `off` serves
+    /// the explicitly configured certificate or, absent one, an independent
+    /// self-signed certificate generated on first boot; `off` serves
     /// plaintext and marks the deployment degraded.
     #[serde(default)]
     pub grpc_tls_mode: GrpcTlsMode,

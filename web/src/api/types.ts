@@ -1763,6 +1763,8 @@ export interface TlsStatusView {
   /** Names the self-signed generator uses for this deployment. */
   default_sans: string[]
   max_validity_days: number
+  /** Whether the agent-facing gRPC listener terminates TLS. */
+  grpc_tls_enabled: boolean
 }
 
 export interface UploadControlPlaneCertificateRequest {

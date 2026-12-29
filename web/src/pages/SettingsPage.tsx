@@ -1576,6 +1576,14 @@ function ControlPlaneTlsCard({ canWrite }: { canWrite: boolean }) {
     },
   })
 
+  const downloadGrpc = useMutation({
+    mutationFn: () => tlsApi.downloadGrpcCertificate(),
+    onSuccess: (pem) => {
+      downloadCertificateFile('pingwaf-grpc.crt', pem)
+      toast.success(t('pages.settings.tlsDownloaded'))
+    },
+  })
+
   const copyFingerprint = async () => {
     if (!certificate) return
     try {
@@ -1756,6 +1764,16 @@ function ControlPlaneTlsCard({ canWrite }: { canWrite: boolean }) {
               >
                 {t('pages.settings.tlsDownload')}
               </Button>
+              {view.grpc_tls_enabled && (
+                <Button
+                  variant="secondary"
+                  loading={downloadGrpc.isPending}
+                  icon={<DownloadSimple weight="duotone" className="h-4 w-4" />}
+                  onClick={() => downloadGrpc.mutate()}
+                >
+                  {t('pages.settings.tlsDownloadGrpc')}
+                </Button>
+              )}
               <Button
                 variant="ghost"
                 disabled={!certificate}

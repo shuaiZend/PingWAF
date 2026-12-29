@@ -142,8 +142,8 @@ pub struct CommonOpts {
     pub grpc_tls_key: Option<String>,
 
     /// Transport security of the gRPC control plane: `tls` (the default)
-    /// serves the configured certificate or, absent one, the self-signed
-    /// control-plane certificate; `off` serves plaintext (degraded).
+    /// serves the configured certificate or, absent one, an independent
+    /// self-signed gRPC certificate; `off` serves plaintext (degraded).
     #[arg(long, env = "PINGWAF_GRPC_TLS_MODE", default_value = "tls")]
     pub grpc_tls_mode: pingwaf_server::config::GrpcTlsMode,
 

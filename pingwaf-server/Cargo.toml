@@ -85,7 +85,7 @@ sha2 = { workspace = true }
 # Control plane self-monitoring: CPU, memory and disk utilisation samples.
 sysinfo = { workspace = true }
 time = { workspace = true }
-x509-parser = { workspace = true }
+x509-parser = { workspace = true, features = ["verify"] }
 # TLS termination for the dashboard listener. Inherits the workspace's rustls
 # requirement (security floor + explicit feature set) and adds `ring`, the
 # provider this crate pins for the dashboard listener and the pingora data

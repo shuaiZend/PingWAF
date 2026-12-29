@@ -23,6 +23,23 @@ verbatim for reference and attribution, and is not maintained here.
   output is reported as a prefix instead of inspected. Credit: Ugur Celik
   (ucsurf).
 
+### Fixed
+
+- **gRPC certificate lifecycle is independent from the console HTTPS
+  certificate.** Updating the dashboard certificate under Settings → Control
+  plane HTTPS no longer rotates the gRPC certificate on restart or breaks
+  enrolled agents. Explicit `grpc_tls_cert` / `grpc_tls_key` files take priority
+  for the listener, agent enrollment, all-in-one trust wiring and certificate
+  downloads; explicit certificates are pinned as self-signed only when their
+  self-signature verifies; the enrollment endpoint rejects a `server_url` scheme
+  that does not match `grpc_tls_mode`; and an existing active gRPC certificate
+  that fails loading stops startup instead of silently generating a new trust
+  anchor.
+  Migration 000131 copies the previously active console certificate into the
+  new `grpc` purpose once so existing agents keep working; restoring a snapshot
+  with a different gRPC certificate preserves the live row when absent or warns
+  that nodes pinning the old anchor must be re-enrolled. Fixes issue #183.
+
 ## [PingWAF 0.33.41] — 2026-12-28
 
 ### Added

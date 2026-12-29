@@ -2046,7 +2046,7 @@ fn connection_hint(
     server_url: &str,
 ) -> Option<&'static str> {
     const PLAINTEXT: &str = "server_url uses http:// but the control plane's gRPC port serves TLS (symptom: h2 protocol error / FRAME_SIZE_ERROR); use https:// and set agent.server_ca_cert (or --server-ca-cert) to the control plane certificate";
-    const UNKNOWN_ISSUER: &str = "the control plane certificate is not trusted; download it (Settings -> Control plane HTTPS) and set agent.server_ca_cert (or --server-ca-cert)";
+    const UNKNOWN_ISSUER: &str = "the gRPC control-plane certificate is not trusted; download the agent certificate (Settings -> Control plane HTTPS -> Download agent certificate) and set agent.server_ca_cert (or --server-ca-cert)";
     const CLOCK_SKEW: &str = "the control plane certificate is not valid yet on this node's clock; sync the clock (timedatectl set-ntp true, or chrony/ntpd) — a node behind the control plane rejects the handshake until its clock catches up";
     const NAME_MISMATCH: &str = "the certificate does not name the host in server_url; set agent.server_tls_name to one of its SANs, or dial a name the certificate carries";
     const UNREACHABLE: &str = "the control plane is unreachable; check server_url, that the gRPC port (9090 by default) is open, and the firewall. A refused connection also happens when the control plane binds gRPC to 127.0.0.1: publish it with --listen-public (installer) or PINGWAF_GRPC_BIND=0.0.0.0 (compose) and allow this node through";

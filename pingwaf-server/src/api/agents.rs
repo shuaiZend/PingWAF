@@ -28,9 +28,11 @@ use crate::api::keys::mint_key;
 use crate::api::state::AppState;
 use crate::auth::AuthUser;
 use crate::grpc::config::now_timestamp;
+use crate::grpc_tls::{
+    pick_tls_name, san_covers_host, serving_certificate_info, ServedCertificate,
+};
 use crate::models::{
-    agent, agent_sites, agent_status, control_plane_certificate, host_sample,
-    permission, site, tls_source,
+    agent, agent_sites, agent_status, host_sample, permission, site, tls_source,
 };
 
 /// `pingwaf.CommandType` values, spelled out so the control plane does not depend
@@ -356,7 +358,8 @@ pub struct EnrollResponse {
     /// command works on a fresh host without extra flags (issue: the old
     /// one-liner failed every new node with `unknown issuer` / name mismatch).
     pub install_command: String,
-    /// `self_signed` or `uploaded`; `unknown` when no certificate row exists.
+    /// `self_signed`, `uploaded`, `disabled` (gRPC TLS off), or `unknown`
+    /// when no certificate can be resolved.
     pub certificate_source: String,
     /// Subject alternative names of the served certificate, for display.
     pub certificate_sans: Vec<String>,
@@ -487,6 +490,37 @@ fn parse_server_url(raw: &str) -> Result<ControlPlaneEndpoint, ApiError> {
     })
 }
 
+/// Parses a `server_url` for the enrollment command and requires its scheme to
+/// match the gRPC listener's TLS mode.
+///
+/// The generated command dials the gRPC port directly: an `http://` URL on a
+/// TLS listener (or `https://` on a plaintext listener) can never connect, so a
+/// mismatch is refused rather than silently rewritten.
+fn parse_server_url_for_grpc(
+    raw: &str,
+    grpc_tls_enabled: bool,
+) -> Result<ControlPlaneEndpoint, ApiError> {
+    let endpoint = parse_server_url(raw)?;
+    let expected = enrollment_scheme(grpc_tls_enabled);
+    let actual = if endpoint.url.starts_with("https://") {
+        "https"
+    } else {
+        "http"
+    };
+    if actual != expected {
+        let transport = if grpc_tls_enabled {
+            "enabled"
+        } else {
+            "disabled"
+        };
+        return Err(ApiError::BadRequest(format!(
+            "invalid server_url: gRPC TLS is {transport}, so server_url must \
+             use {expected}:// (got {actual}://)"
+        )));
+    }
+    Ok(endpoint)
+}
+
 /// Parses a TCP port, rejecting zero and anything above `u16::MAX`.
 fn parse_port(raw: &str) -> Result<String, ApiError> {
     let invalid = || {
@@ -505,57 +539,6 @@ fn parse_port(raw: &str) -> Result<String, ApiError> {
         return Err(invalid());
     }
     Ok(port.to_string())
-}
-
-/// Whether one of the certificate's SANs names `host`.
-///
-/// IP literals are compared after parsing, so `[::1]` in the URL matches
-/// `::1` in the certificate.
-fn san_covers_host(sans: &[String], host: &str) -> bool {
-    let host = host.trim().to_ascii_lowercase();
-    let host_ip = host.parse::<std::net::IpAddr>().ok();
-    sans.iter().any(|san| {
-        let san = san.trim().to_ascii_lowercase();
-        if san == host {
-            return true;
-        }
-        match (host_ip, san.parse::<std::net::IpAddr>().ok()) {
-            (Some(left), Some(right)) => left == right,
-            _ => false,
-        }
-    })
-}
-
-/// Picks the name to verify the certificate against when the dialled host is
-/// not one of its SANs.
-///
-/// Prefers the certificate's common name (when it is also a SAN, which is what
-/// every generated pair carries), then the first non-`localhost` DNS SAN.
-/// Returns `None` when the certificate names no DNS host at all — an IP-only
-/// certificate cannot be verified under a hostname.
-fn pick_tls_name(sans: &[String], common_name: Option<&str>) -> Option<String> {
-    let is_dns_name = |name: &str| name.parse::<std::net::IpAddr>().is_err();
-    let dns_sans: Vec<&str> = sans
-        .iter()
-        .map(|san| san.trim())
-        .filter(|san| !san.is_empty() && is_dns_name(san))
-        .collect();
-    let common_name = common_name
-        .map(str::trim)
-        .filter(|cn| !cn.is_empty() && is_dns_name(cn));
-    if let Some(common_name) = common_name {
-        if dns_sans
-            .iter()
-            .any(|san| san.eq_ignore_ascii_case(common_name))
-        {
-            return Some(common_name.to_ascii_lowercase());
-        }
-    }
-    dns_sans
-        .iter()
-        .find(|san| !san.eq_ignore_ascii_case("localhost"))
-        .or_else(|| dns_sans.first())
-        .map(|san| san.to_ascii_lowercase())
 }
 
 /// Builds the copy-paste installer command.
@@ -606,7 +589,7 @@ struct EnrollmentTls {
 /// leaf would break the node at the next renewal.
 fn enrollment_tls(
     host: &str,
-    cert: Option<&control_plane_certificate::Model>,
+    cert: Option<&ServedCertificate>,
 ) -> EnrollmentTls {
     let Some(cert) = cert else {
         return EnrollmentTls {
@@ -615,20 +598,18 @@ fn enrollment_tls(
             server_ca_pem: None,
             server_tls_name: None,
             certificate_warning: Some(
-                "the control plane has no stored certificate; the command \
-                 assumes the gRPC endpoint is publicly trusted"
+                "the control plane has no usable gRPC certificate; the \
+                 command assumes the gRPC endpoint is publicly trusted"
                     .to_string(),
             ),
         };
     };
-    let sans = serde_json::from_value::<Vec<String>>(cert.sans.clone())
-        .unwrap_or_default();
-    let covered = san_covers_host(&sans, host);
+    let covered = san_covers_host(&cert.sans, host);
     let self_signed = cert.source == tls_source::SELF_SIGNED;
     let tls_name = if covered {
         None
     } else {
-        pick_tls_name(&sans, cert.common_name.as_deref())
+        pick_tls_name(&cert.sans, cert.common_name.as_deref())
     };
     let warning = if !covered && tls_name.is_none() {
         Some(format!(
@@ -641,10 +622,25 @@ fn enrollment_tls(
     };
     EnrollmentTls {
         certificate_source: cert.source.clone(),
-        certificate_sans: sans,
+        certificate_sans: cert.sans.clone(),
         server_ca_pem: self_signed.then(|| cert.cert_pem.clone()),
         server_tls_name: tls_name,
         certificate_warning: warning,
+    }
+}
+
+/// Enrollment response when the gRPC listener runs in degraded plaintext mode.
+fn enrollment_tls_plaintext() -> EnrollmentTls {
+    EnrollmentTls {
+        certificate_source: "disabled".to_string(),
+        certificate_sans: Vec::new(),
+        server_ca_pem: None,
+        server_tls_name: None,
+        certificate_warning: Some(
+            "gRPC TLS is disabled (grpc_tls_mode = \"off\"); the agent \
+             connects over plaintext"
+                .to_string(),
+        ),
     }
 }
 
@@ -695,6 +691,33 @@ async fn enroll(
         ));
     }
 
+    // Resolve the address and served certificate before minting a key, so an
+    // invalid address or unreadable gRPC certificate cannot leave an orphan
+    // enrollment key behind.
+    let grpc_tls_enabled = state.config.grpc_tls_enabled();
+    let endpoint = match payload.server_url.as_deref() {
+        Some(raw) => parse_server_url_for_grpc(raw, grpc_tls_enabled)?,
+        None => parse_server_url_for_grpc(
+            &agent_server_url(&state, &headers),
+            grpc_tls_enabled,
+        )?,
+    };
+    let tls = match serving_certificate_info(&state.config, &state.db).await {
+        Ok(Some(certificate)) => {
+            enrollment_tls(&endpoint.host, Some(&certificate))
+        },
+        Ok(None) => enrollment_tls_plaintext(),
+        Err(err) => {
+            tracing::error!(
+                error = %err,
+                "failed to resolve the gRPC TLS certificate for enrollment"
+            );
+            return Err(ApiError::Internal(
+                "the gRPC TLS certificate could not be resolved".to_string(),
+            ));
+        },
+    };
+
     // Machine credentials belong to the hidden system principal, not to the
     // administrator who happened to click "Add node": disabling or renaming
     // that account must not strand the enrolled edge.
@@ -704,19 +727,6 @@ async fn enroll(
     let (model, token) =
         mint_key(&state, system.id, name, enroll_key_permissions(), None)
             .await?;
-
-    // The operator may override the address (a reverse proxy, a different
-    // gRPC port, a name only the agents can resolve); otherwise it is derived
-    // from the dashboard host exactly as before.
-    let endpoint = match payload.server_url.as_deref() {
-        Some(raw) => parse_server_url(raw)?,
-        None => parse_server_url(&agent_server_url(&state, &headers))?,
-    };
-    let certificate = crate::api::system_tls::active_certificate(&state)
-        .await
-        .ok()
-        .flatten();
-    let tls = enrollment_tls(&endpoint.host, certificate.as_ref());
     let install_command = install_command_for(
         &endpoint.url,
         &token,
@@ -772,70 +782,13 @@ pub(crate) fn agent_server_url(
         .map(host_without_port)
         .filter(|host| !host.is_empty() && *host != "localhost")
         .unwrap_or("localhost");
-    let scheme = request_scheme(
-        headers,
-        state.control_tls.is_enabled(),
-        state.config.passkey_trust_forwarded_proto,
-    );
+    let scheme = enrollment_scheme(state.config.grpc_tls_enabled());
     format!("{scheme}://{host}:{port}")
 }
 
-/// The scheme the browser used to reach the console.
-///
-/// The endpoint handed to an agent has to speak the same scheme the operator's
-/// browser used: the gRPC listener serves TLS by default, so a hard-coded
-/// `http://` produces a command whose plaintext h2 preface hits a TLS port and
-/// fails the handshake (the agent only shows a cryptic h2 error). A reverse
-/// proxy that terminates TLS hides the browser's scheme, so
-/// `X-Forwarded-Proto` is believed first and the `Referer` — which is the
-/// console page the operator is looking at — second. Only when neither is
-/// usable does the listener decide.
-///
-/// This value only shapes a piece of copyable text; it never decides how a
-/// connection is encrypted, and the endpoint still requires an authenticated
-/// caller with write access.
-///
-/// `X-Forwarded-Proto` is believed only when the deployment opted into
-/// trusting forwarded headers (`passkey_trust_forwarded_proto`), the same
-/// switch the passkey origin check uses: a direct caller must not be able to
-/// talk the control plane into advertising a scheme it never served.
-fn request_scheme(
-    headers: &HeaderMap,
-    tls_enabled: bool,
-    trust_forwarded_proto: bool,
-) -> &'static str {
-    fn known(raw: &str) -> Option<&'static str> {
-        let raw = raw.trim();
-        if raw.eq_ignore_ascii_case("https") {
-            Some("https")
-        } else if raw.eq_ignore_ascii_case("http") {
-            Some("http")
-        } else {
-            None
-        }
-    }
-
-    let forwarded = if trust_forwarded_proto {
-        headers
-            .get("x-forwarded-proto")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(',').next())
-            .and_then(known)
-    } else {
-        None
-    };
-    if let Some(scheme) = forwarded {
-        return scheme;
-    }
-    if let Some(scheme) = headers
-        .get(header::REFERER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split_once("://"))
-        .and_then(|(scheme, _)| known(scheme))
-    {
-        return scheme;
-    }
-    if tls_enabled {
+/// The scheme an agent enrollment command advertises for the gRPC listener.
+fn enrollment_scheme(grpc_tls_enabled: bool) -> &'static str {
+    if grpc_tls_enabled {
         "https"
     } else {
         "http"
@@ -1636,8 +1589,6 @@ pub fn resolve_site_scope(
 
 #[cfg(test)]
 mod tests {
-    use axum::http::HeaderValue;
-
     use super::*;
 
     fn request(command: &str) -> CommandRequest {
@@ -1704,89 +1655,12 @@ mod tests {
         assert!(build_command(&request("self-destruct"), None).is_err());
     }
 
-    fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
-        let mut map = HeaderMap::new();
-        for (name, value) in pairs {
-            map.insert(*name, HeaderValue::from_str(value).unwrap());
-        }
-        map
-    }
-
     #[test]
-    fn enrollment_scheme_follows_the_browser() {
-        // A trusted TLS-terminating proxy is authoritative about the scheme.
-        assert_eq!(
-            request_scheme(
-                &headers(&[("x-forwarded-proto", "https")]),
-                false,
-                true
-            ),
-            "https"
-        );
-        // A proxy chain reports the client-facing scheme first.
-        assert_eq!(
-            request_scheme(
-                &headers(&[("x-forwarded-proto", "https, http")]),
-                false,
-                true
-            ),
-            "https"
-        );
-        // Header values are case-insensitive, like the tokens they carry.
-        assert_eq!(
-            request_scheme(
-                &headers(&[("x-forwarded-proto", "HTTPS")]),
-                false,
-                true
-            ),
-            "https"
-        );
-        // Without the trust opt-in the same header must not be believed.
-        assert_eq!(
-            request_scheme(
-                &headers(&[("x-forwarded-proto", "https")]),
-                false,
-                false
-            ),
-            "http"
-        );
-        // The console page the operator is looking at decides even when the
-        // forwarded header is not trusted — a proxy may not set it at all.
-        assert_eq!(
-            request_scheme(
-                &headers(&[("referer", "https://waf.example.com:9080/agents")]),
-                false,
-                false
-            ),
-            "https"
-        );
-        assert_eq!(
-            request_scheme(
-                &headers(&[("referer", "http://10.0.0.5:9080/agents")]),
-                false,
-                true
-            ),
-            "http"
-        );
-        // Junk in a header is ignored instead of being echoed into the command.
-        assert_eq!(
-            request_scheme(
-                &headers(&[
-                    ("x-forwarded-proto", "ftp"),
-                    ("referer", "https://waf.example.com/")
-                ]),
-                false,
-                true
-            ),
-            "https"
-        );
-        assert_eq!(
-            request_scheme(&headers(&[("referer", "not a url")]), false, true),
-            "http"
-        );
-        // Nothing usable: fall back to whether this listener serves TLS.
-        assert_eq!(request_scheme(&HeaderMap::new(), true, false), "https");
-        assert_eq!(request_scheme(&HeaderMap::new(), false, false), "http");
+    fn enrollment_scheme_follows_the_grpc_tls_mode() {
+        // The installer command dials the gRPC listener, so its scheme follows
+        // that listener's TLS mode — not whether the dashboard is HTTPS.
+        assert_eq!(enrollment_scheme(true), "https");
+        assert_eq!(enrollment_scheme(false), "http");
     }
 
     fn ips(command: &str, addresses: &[&str]) -> CommandRequest {
@@ -2015,6 +1889,44 @@ mod tests {
     }
 
     #[test]
+    fn explicit_server_url_scheme_must_match_grpc_tls_mode() {
+        assert_eq!(
+            parse_server_url_for_grpc("https://waf.example.com:9090", true)
+                .unwrap()
+                .url,
+            "https://waf.example.com:9090"
+        );
+        assert_eq!(
+            parse_server_url_for_grpc("http://waf.example.com:9090", false)
+                .unwrap()
+                .url,
+            "http://waf.example.com:9090"
+        );
+
+        let err =
+            parse_server_url_for_grpc("http://waf.example.com:9090", true)
+                .unwrap_err();
+        match err {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("must use https://"));
+                assert!(message.contains("got http://"));
+            },
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        let err =
+            parse_server_url_for_grpc("https://waf.example.com:9090", false)
+                .unwrap_err();
+        match err {
+            ApiError::BadRequest(message) => {
+                assert!(message.contains("must use http://"));
+                assert!(message.contains("got https://"));
+            },
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
     fn server_url_rejects_anything_that_could_change_the_command() {
         for raw in [
             "",
@@ -2093,24 +2005,14 @@ mod tests {
         source: &str,
         sans: &[&str],
         common_name: Option<&str>,
-    ) -> control_plane_certificate::Model {
-        control_plane_certificate::Model {
-            id: Uuid::new_v4(),
+    ) -> ServedCertificate {
+        ServedCertificate {
             source: source.to_string(),
             cert_pem:
                 "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"
                     .to_string(),
-            key_pem: String::new(),
-            subject_dn: "CN=PingWAF Control Plane".to_string(),
             common_name: common_name.map(str::to_string),
-            sans: serde_json::json!(sans),
-            serial: "01".to_string(),
-            fingerprint_sha256: "ab".repeat(32),
-            not_before: Utc::now(),
-            not_after: Utc::now(),
-            is_active: true,
-            created_by: None,
-            created_at: Utc::now(),
+            sans: sans.iter().map(|san| (*san).to_string()).collect(),
         }
     }
 
@@ -2164,9 +2066,15 @@ mod tests {
         assert!(tls.server_ca_pem.is_some());
         assert!(tls.certificate_warning.is_some());
 
-        // No certificate row at all.
+        // No certificate at all.
         let tls = enrollment_tls("waf.example.com", None);
         assert_eq!(tls.certificate_source, "unknown");
+        assert!(tls.certificate_warning.is_some());
+
+        // Plaintext gRPC mode must not claim to pin a stored certificate.
+        let tls = enrollment_tls_plaintext();
+        assert_eq!(tls.certificate_source, "disabled");
+        assert!(tls.server_ca_pem.is_none());
         assert!(tls.certificate_warning.is_some());
     }
 

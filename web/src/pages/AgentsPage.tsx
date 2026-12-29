@@ -1677,7 +1677,9 @@ export function AgentsPage() {
                       ? t('pages.agents.certSelfSigned')
                       : enrollResult.certificate_source === 'uploaded'
                         ? t('pages.agents.certUploaded')
-                        : t('pages.agents.certUnknown')}
+                        : enrollResult.certificate_source === 'disabled'
+                          ? t('pages.agents.certDisabled')
+                          : t('pages.agents.certUnknown')}
                   </Badge>
                   <span className="pw-mono break-all text-fg">{enrollResult.server_url}</span>
                 </div>

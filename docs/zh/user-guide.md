@@ -641,6 +641,19 @@ Passkey 需要安全上下文：HTTPS 主机名或 `localhost`；`http://` 或�
 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY` 与 `Referrer-Policy`；反向代理不得剥离或放宽，
 分源部署只应显式放宽 `connect-src`。详见 [api.md → Response security headers](../api.md#response-security-headers)。
 
+### 添加边缘节点与 gRPC 证书
+
+**Agents → 添加节点** 会创建 Agent key 并生成安装命令：
+
+- **控制面地址**：默认由当前控制台主机 + gRPC 端口推导；scheme 跟随 `grpc_tls_mode`（`tls` 为 `https://`，`off` 为 `http://`）。显式填写 `server_url` 时 scheme 必须与实际模式一致，否则返回 `400`，不会静默改写。
+- **证书来源**：命令基于 gRPC listener 实际提供的证书，显式 `grpc_tls_cert` / `grpc_tls_key` 优先，否则使用数据库 `control_plane_certificates` 中 `purpose = 'grpc'` 的证书；该证书与控制台 HTTPS 证书相互独立。
+  - 自签证书：生成多行安装命令，将信任锚写入 `/tmp/pingwaf-cp-ca.pem` 并传入 `--server-ca-cert`；弹窗也提供下载 CA 证书。
+  - 公共证书链：单行命令，不固定叶子证书。
+  - 地址不在证书 SAN 中时自动添加 `--server-tls-name`；没有可用 DNS 名称时弹窗给出警告。
+- **轮换与故障**：在 **Settings → Control plane HTTPS** 更换证书不会更换 gRPC 证书，也不会使已注册节点失效。单独轮换 gRPC 证书需配置显式 `grpc_tls_cert` / `grpc_tls_key` 并重启，或明确清空数据库中的 `grpc` 证书行后重新生成（现有节点需重新注册或更新 CA）。若已有 active `grpc` 证书但证书/私钥校验失败，启动会报错而不会静默生成新信任根。多副本部署通过数据库共享 `grpc` 证书；使用显式文件时各副本必须配置同一对文件并在轮换后重启全部副本。
+
+详见英文：[Adding an edge node](../user-guide.md#adding-an-edge-node)。
+
 ### gRPC 反向代理
 
 Kong 等 L7 网关的 `read_timeout` 会在流式 RPC 一段时间没有响应字节时断开连接（Kong 默认 60s）。

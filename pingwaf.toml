@@ -31,13 +31,14 @@ tls_enabled = true
 # gRPC control plane listen address (agents connect here). Loopback by default;
 # set 0.0.0.0 for remote agents (keep gRPC TLS on).
 grpc_addr = "127.0.0.1:9090"
-# TLS for the gRPC control plane: "tls" (default) serves agents over TLS,
-# reusing the dashboard certificate — self-signed on first boot unless the
-# optional grpc_tls_cert/key below are configured. "off" serves plaintext
+# TLS for the gRPC control plane: "tls" (default) serves agents over TLS
+# with an independent self-signed certificate generated on first boot unless
+# the optional grpc_tls_cert/key below are configured. Rotating the dashboard
+# certificate does not change this gRPC certificate. "off" serves plaintext
 # and is logged as degraded; agents then connect via http://.
 # grpc_tls_mode = "tls"
 # Explicit certificate pair (PEM paths; both must be set). When set, these
-# take precedence over the dashboard certificate.
+# take precedence over the generated gRPC certificate.
 # grpc_tls_cert = "/etc/pingwaf/certs/grpc.pem"
 # grpc_tls_key = "/etc/pingwaf/certs/grpc-key.pem"
 # JWT signing secret (must be >= 16 characters, change in production!)
@@ -61,9 +62,10 @@ serve_frontend = true
 # plane serves TLS by default, so agents use https:// (all-in-one pins the
 # certificate automatically).
 # server_url = "https://127.0.0.1:9090"
-# CA (or chain) that signed the control plane's gRPC certificate — download
-# it from Settings → Control plane HTTPS. Without it the bundled webpki
-# roots apply (i.e. a real, publicly trusted certificate just works).
+# CA (or chain) for the control plane's gRPC certificate — download it from
+# Settings → Control plane HTTPS → Download agent certificate. Without it the
+# bundled webpki roots apply (i.e. a real, publicly trusted certificate just
+# works).
 # server_ca_cert = "/etc/pingwaf/certs/grpc-ca.pem"
 # API key for agent authentication (generated on first registration)
 api_key = ""

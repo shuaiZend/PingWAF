@@ -324,7 +324,7 @@ Browse to **<https://localhost:9080>** and log in with:
 
 The certificate is self-signed on first boot, so the browser shows a warning
 until you either trust it or upload a real certificate under **Settings →
-Control plane HTTPS** (where you can also download the current one). Set
+Control plane HTTPS** (where you can also download the current console certificate). Set
 `PINGWAF_TLS_SANS` / `tls_sans` to the hostname you use, otherwise the
 generated certificate does not cover it.
 
@@ -806,7 +806,7 @@ failover policies and the global default are configurable in the console).
 
 ```bash
 # Central control plane — gRPC TLS is on by default; the first boot generates
-# a self-signed CA + certificate into the data directory
+# an independent self-signed gRPC certificate stored in the database
 pingwaf server \
   --db-url "postgres://pingwaf:pingwaf@localhost:5432/pingwaf" \
   --admin-addr 0.0.0.0:9080 \
@@ -814,9 +814,10 @@ pingwaf server \
   --jwt-secret "$(openssl rand -hex 32)"
 
 # Each edge node — use the console's Nodes → Add node flow (or
-# POST /api/v1/agents/enroll) to mint the enrollment key and command.
-# The generated command does not include the control plane's CA; add it
-# when the control plane uses its self-signed certificate.
+# POST /api/v1/agents/enroll) to mint the enrollment key and command; for a
+# self-signed gRPC certificate the command embeds the trust anchor automatically.
+# A manual install downloads the agent certificate from
+# Settings → Control plane HTTPS → Download agent certificate.
 pingwaf agent \
   --server-url "https://control-plane:9090" \
   --server-ca-cert /etc/pingwaf/grpc-ca.pem \
@@ -1049,9 +1050,10 @@ Checklist:
 1. Port `9090` reachable from the agent host: `nc -vz control-plane 9090`.
 2. `--server-url` uses the **gRPC** port (9090), not the dashboard port (9080),
    and the scheme matches the server's gRPC TLS mode — `https://` with the
-   default TLS (hand the agent the server's CA via `--server-ca-cert`, e.g.
-   `/var/lib/pingwaf/data/grpc-ca.pem` on the control plane), `http://` only
-   when the server runs `grpc_tls_mode = "off"`.
+   default TLS (hand the agent the gRPC certificate via `--server-ca-cert`,
+   downloaded as **Settings → Control plane HTTPS → Download agent
+   certificate**), `http://` only when the server runs
+   `grpc_tls_mode = "off"`.
 3. The API key is valid — regenerate it in **Settings → API Keys**.
 4. The server was started in `server` or `all-in-one` mode.
 5. Clocks are synchronised (NTP); skewed clocks break TLS and token checks.

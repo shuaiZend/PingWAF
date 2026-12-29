@@ -78,7 +78,8 @@ curl -sk -o /dev/null -w '%{http_code}\n' https://localhost:9080/healthz   # 期
   HTTP-01；验证请求落到 80 端口所属实例（通常是控制面）而不是 agent，最终 `acme_failed`。暂不能升级控制面时，
   可在 agent 单元设置 `PINGAP_DISABLE_ACME=true` 停止重试，并改用上传证书。
 - **CA 持久化**：安装器会把 `--server-ca-cert` 复制到 `/etc/pingwaf/grpc-ca.pem`，配置和单元引用该持久路径；
-  源文件可以放在临时目录。控制台生成的安装命令不含 CA / `--server-tls-name`，自签控制面需要手动补上。
+  源文件可以放在临时目录。控制台「添加节点」生成的安装命令在自签 gRPC 证书下会自动内嵌 CA 与 `--server-tls-name`；
+  手动安装时可从 设置 → 控制台 HTTPS → 下载 agent 证书 获取。
 - **重启与注册校验**：安装器会重启已运行的 agent 单元（`enable --now` 不会重启），并在 60 秒内等待
   `Registered with control plane`；未注册会以非零退出，而不是只打印 “installed successfully”。
 - **手动 tarball 安装（all-in-one）**：归档内的 `pingwaf.service` / `pingwaf.toml` 在
@@ -116,12 +117,12 @@ curl -sk -o /dev/null -w '%{http_code}\n' https://localhost:9080/healthz   # 期
 
 ## 6. TLS
 
-- **控制面 9080**：首启自动生成自签名证书；生产建议在 **Settings → Control plane HTTPS** 上传正式证书，并用 `PINGWAF_TLS_SANS` 指定主机名。
+- **控制面 9080**：首启自动生成自签名证书；生产建议在 **Settings → Control plane HTTPS** 上传正式证书，并用 `PINGWAF_TLS_SANS` 指定主机名。该证书只用于控制台/API，与 gRPC 证书相互独立。
 - **业务站点**：使用 ACME（Let's Encrypt）或上传证书，启用 HSTS 并强制 HTTPS。all-in-one 模式下由内嵌数据面签发，
   控制面每 30 秒把 `acme_state.toml` 中签发的 PEM 同步到 `site_certificates` 并下发给所有 agent；这样 80 端口
   指向控制面的 edge agent 不必自己发起（也必然失败的）HTTP-01 订单。路径可用 `PINGWAF_ACME_STATE` 覆盖。
   远程 agent 若不是该域名 80 端口的落点，应改用 **DNS-01**。
-- **gRPC 9090**：默认 TLS（首启生成自签 CA）；仅在完全受控的环回 all-in-one 场景才考虑 `grpc_tls_mode = "off"`。
+- **gRPC 9090**：默认 TLS，首启生成独立自签 gRPC 证书并持久化到数据库的 `grpc` 用途行；更换控制台 HTTPS 证书不会更换该 gRPC 证书。若已有 active `grpc` 证书但证书/私钥校验失败，启动会直接失败而不会静默生成新证书（需要修复该行、显式配置 `grpc_tls_cert`/`grpc_tls_key`，或明确清空该行后重新注册节点）。恢复包含不同 active gRPC 证书的部署备份会给出恢复警告，需重启所有控制面副本并重新注册固定旧证书的节点；多副本部署通过数据库共享 `grpc` 证书，若使用显式 `grpc_tls_cert`/`grpc_tls_key` 则每个副本必须配置同一对文件，轮换后需重启全部副本。仅在完全受控的环回 all-in-one 场景才考虑 `grpc_tls_mode = "off"`。
 
 ## 7. 安全加固清单
 

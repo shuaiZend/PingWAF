@@ -15,8 +15,8 @@ pub struct AgentConfig {
     #[serde(default)]
     pub server_ca_cert: Option<String>,
     /// Inline PEM with the CA (or chain) to trust, injected in all-in-one
-    /// mode where the self-signed control-plane certificate lives in the
-    /// database and no file exists. Takes precedence over `server_ca_cert`.
+    /// mode where the self-signed gRPC certificate lives in the database and
+    /// no file exists. Takes precedence over `server_ca_cert`.
     #[serde(default)]
     pub server_ca_pem: Option<String>,
     /// Name used for TLS SNI and certificate verification instead of the

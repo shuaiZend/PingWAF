@@ -180,36 +180,27 @@ fn non_empty_opt(value: &str) -> Option<String> {
 /// Convert CLI all-in-one options into an `AgentConfig`.
 ///
 /// In all-in-one mode the agent connects to the local server via loopback.
-/// TLS is the default: the URL switches to `https://` and the CA is resolved
-/// at boot (an explicitly configured certificate file is trusted directly;
-/// otherwise `run` injects the self-signed control-plane certificate as
-/// inline PEM once the database is reachable).
+/// TLS is the default: the URL switches to `https://` and the trust anchor is
+/// resolved at boot by `run` from the certificate the gRPC listener actually
+/// serves (explicit files, or the dedicated stored gRPC certificate).
 #[cfg(not(feature = "edge"))]
 fn agent_config_from_all_in_one(opts: &AllInOneOpts) -> AgentConfig {
     // Derive the loopback gRPC URL from the configured gRPC address
     let port = extract_port(&opts.common.grpc_addr);
-    let (server_url, server_ca_cert) =
-        match (&opts.common.grpc_tls_cert, &opts.common.grpc_tls_key) {
-            (Some(cert), Some(_)) => {
-                (format!("https://127.0.0.1:{port}"), Some(cert.clone()))
-            },
-            _ => match opts.common.grpc_tls_mode {
-                pingwaf_server::config::GrpcTlsMode::Off => {
-                    (format!("http://127.0.0.1:{port}"), None)
-                },
-                pingwaf_server::config::GrpcTlsMode::Tls => {
-                    (format!("https://127.0.0.1:{port}"), None)
-                },
-            },
-        };
+    let server_url = match opts.common.grpc_tls_mode {
+        pingwaf_server::config::GrpcTlsMode::Off => {
+            format!("http://127.0.0.1:{port}")
+        },
+        pingwaf_server::config::GrpcTlsMode::Tls => {
+            format!("https://127.0.0.1:{port}")
+        },
+    };
     AgentConfig {
         server_url,
         api_key: opts.api_key.clone(),
         agent_id: String::new(),
-        server_ca_cert,
+        server_ca_cert: None,
         server_ca_pem: None,
-        // The embedded agent dials loopback, which the generated certificate
-        // always covers.
         server_tls_name: None,
         tunnel_addr: non_empty_opt(&opts.tunnel_addr),
         heartbeat_interval_secs: opts.heartbeat_interval_secs,
@@ -2879,13 +2870,18 @@ pub async fn run(mode: RunMode) -> anyhow::Result<()> {
             }
 
             // Pin the gRPC listener certificate: all-in-one serves TLS by
-            // default, so the embedded agent needs the console certificate
-            // (or the explicitly configured one) as its trust anchor.
-            match pingwaf_server::embedded_agent_ca_pem(&server_config).await {
-                Ok(Some(pem)) => {
-                    agent_config.server_ca_pem = Some(pem);
+            // default, so the embedded agent needs the certificate the gRPC
+            // listener actually serves (explicit files or the dedicated
+            // stored gRPC certificate, never the console HTTPS certificate).
+            match pingwaf_server::embedded_agent_tls(&server_config).await {
+                Ok(Some(tls)) => {
+                    agent_config.server_ca_pem = tls.server_ca_pem;
+                    agent_config.server_tls_name = tls.server_tls_name;
                 },
-                Ok(None) => {},
+                Ok(None) => {
+                    agent_config.server_ca_pem = None;
+                    agent_config.server_tls_name = None;
+                },
                 Err(e) => {
                     error!(target: LOG_TARGET,
                         error = %e,
@@ -3528,6 +3524,46 @@ mod tests {
         PingWafCli::try_parse_from(args)
             .expect("the invocation must parse")
             .command
+    }
+
+    #[cfg(not(feature = "edge"))]
+    #[test]
+    fn all_in_one_agent_scheme_follows_grpc_tls_mode() {
+        let PingWafCommand::AllInOne(opts) =
+            parse_command(&["pingwaf", "all-in-one"])
+        else {
+            panic!("expected all-in-one command");
+        };
+        let agent = agent_config_from_all_in_one(&opts);
+        assert_eq!(agent.server_url, "https://127.0.0.1:9090");
+        assert!(agent.server_ca_cert.is_none());
+        assert!(agent.server_ca_pem.is_none());
+
+        let PingWafCommand::AllInOne(opts) =
+            parse_command(&["pingwaf", "all-in-one", "--grpc-tls-mode", "off"])
+        else {
+            panic!("expected all-in-one command");
+        };
+        let agent = agent_config_from_all_in_one(&opts);
+        assert_eq!(agent.server_url, "http://127.0.0.1:9090");
+        assert!(agent.server_ca_cert.is_none());
+
+        let PingWafCommand::AllInOne(opts) = parse_command(&[
+            "pingwaf",
+            "all-in-one",
+            "--grpc-tls-cert",
+            "/tmp/grpc.pem",
+            "--grpc-tls-key",
+            "/tmp/grpc-key.pem",
+        ]) else {
+            panic!("expected all-in-one command");
+        };
+        let agent = agent_config_from_all_in_one(&opts);
+        assert_eq!(agent.server_url, "https://127.0.0.1:9090");
+        // Explicit trust material is resolved by run() from the certificate
+        // the gRPC listener actually serves.
+        assert!(agent.server_ca_cert.is_none());
+        assert!(agent.server_ca_pem.is_none());
     }
 
     #[cfg(not(feature = "edge"))]
