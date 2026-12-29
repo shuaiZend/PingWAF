@@ -96,3 +96,10 @@ maître du portail et la clé privée ES256 ; restaurer un instantané masqué s
 clé active est refusé. Voir le
 [modèle de menaces de l'authentification unifiée](https://github.com/shuaiZend/PingWAF/blob/main/docs/unified-auth-threat-model.md)
 pour les frontières de confiance et les risques résiduels.
+
+La porte OIDC d’un site conserve son propre secret de cookie. La console peut
+générer un secret hexadécimal minuscule de 64 caractères (32 octets aléatoires,
+256 bits d’entropie) ; les valeurs saisies manuellement doivent contenir
+16–256 caractères et au plus 256 octets UTF-8, sans restriction de jeu de
+caractères (`+ / =` base64, espaces/ponctuation et non-ASCII acceptés). Après
+enregistrement il est masqué : inutile de conserver le texte en clair en local.

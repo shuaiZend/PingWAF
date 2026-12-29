@@ -97,3 +97,10 @@ secret and ES256 private key; restoring a redacted snapshot without the live
 secret is refused. See the
 [unified authentication threat model](https://github.com/shuaiZend/PingWAF/blob/main/docs/unified-auth-threat-model.md)
 for the trust boundaries and residual risks.
+
+A site's OIDC gate keeps its own cookie secret. The console can generate a
+64-character lowercase hex secret (32 random bytes, 256 bits of entropy);
+manual values must be 16–256 characters and at most 256 UTF-8 bytes, with no
+character-set restriction (base64 `+ / =`, spaces/punctuation and non-ASCII
+are accepted). After saving it is masked, so there is no need to keep the
+plaintext locally.

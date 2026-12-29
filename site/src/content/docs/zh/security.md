@@ -63,3 +63,5 @@ Password、OIDC 或 both，并让一个普通 PingWAF 站点的 upstream 指向�
 Provider、issuer 或门户 origin 变化时会撤销受影响的会话。配置版本和备份会脱敏门户
 主密钥与 ES256 私钥；没有 live 密钥时，恢复脱敏快照会被拒绝。信任边界和残余风险见
 [统一认证威胁模型](https://github.com/shuaiZend/PingWAF/blob/main/docs/unified-auth-threat-model.md)。
+
+站点的 OIDC 登录有自己的 Cookie 密钥。控制台可以自动生成 64 个小写十六进制字符（32 字节，256 bit 熵）；手动填写需为 16–256 个字符且不超过 256 个 UTF-8 字节，不限制字符集（支持 base64 的 `+ / =`、空格/标点及非 ASCII 字符）。保存后界面只显示掩码，无需在本地保存明文。

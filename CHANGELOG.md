@@ -10,6 +10,17 @@ verbatim for reference and attribution, and is not maintained here.
 
 ## [Unreleased]
 
+### Added
+
+- **OIDC cookie secret generator and validation.** The site OIDC panel can
+  generate a random 64-character lowercase hexadecimal cookie secret
+  (32 random bytes, 256 bits of entropy) and validates manual input against the
+  server contract: 16–256 Unicode characters and at most 256 UTF-8 bytes, with
+  no character-set restriction (base64 `+ / =`, spaces/punctuation and
+  non-ASCII are accepted). Disabled sites keep their previous save behavior,
+  and the input no longer truncates long values at 256 characters so
+  overlength values show an error instead of being silently saved truncated.
+
 ### Security
 
 - **Bodies with an over-long or failed `Content-Encoding` chain are no longer

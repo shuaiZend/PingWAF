@@ -95,3 +95,11 @@ secreto maestro del portal y la clave privada ES256; restaurar una instantánea
 ocultada sin la clave viva se rechaza. Consulta el
 [modelo de amenazas de la autenticación unificada](https://github.com/shuaiZend/PingWAF/blob/main/docs/unified-auth-threat-model.md)
 para los límites de confianza y los riesgos residuales.
+
+La puerta OIDC de un sitio mantiene su propio secreto de cookie. La consola
+puede generar un secreto hexadecimal en minúsculas de 64 caracteres (32 bytes
+aleatorios, 256 bits de entropía); los valores manuales deben tener 16–256
+caracteres y como máximo 256 bytes UTF-8, sin restricción de conjunto de
+caracteres (se aceptan `+ / =` de base64, espacios/signos de puntuación y
+caracteres no ASCII). Tras guardarlo se enmascara, por lo que no hace falta
+conservar el texto plano localmente.

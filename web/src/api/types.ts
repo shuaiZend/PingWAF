@@ -3299,6 +3299,8 @@ export const OIDC_DEFAULT_SESSION_TTL_SECONDS = 43200
 export const OIDC_MIN_SESSION_TTL_SECONDS = 60
 export const OIDC_MAX_SESSION_TTL_SECONDS = 31536000
 export const OIDC_MIN_COOKIE_SECRET_LENGTH = 16
+/** Front-end input bound for the cookie secret field. */
+export const OIDC_MAX_COOKIE_SECRET_LENGTH = 256
 export const OIDC_MAX_PROVIDER_NAME_LENGTH = 128
 export const OIDC_MAX_ACCESS_RULES = 32
 /** `scopes` always contains `openid`; the control plane adds it. */

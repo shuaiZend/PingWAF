@@ -13,6 +13,8 @@ import {
   OIDC_DEFAULT_COOKIE_NAME,
   OIDC_DEFAULT_REDIRECT_PATH,
   OIDC_DEFAULT_SESSION_TTL_SECONDS,
+  OIDC_MAX_COOKIE_SECRET_LENGTH,
+  OIDC_MIN_COOKIE_SECRET_LENGTH,
 } from './types'
 
 /**
@@ -65,6 +67,94 @@ export const siteOidcApi = {
 export const siteOidcKeys = {
   all: ['site-oidc'] as const,
   detail: (siteId: string) => [...siteOidcKeys.all, siteId] as const,
+}
+
+const COOKIE_SECRET_GENERATION_BYTES = 32
+
+/**
+ * Generates a 256-bit secret: 32 random bytes rendered as 64 lowercase hex
+ * characters (256 bits of entropy), matching the `openssl rand -hex 32` style
+ * used elsewhere.
+ */
+export function generateCookieSecret(): string {
+  const bytes = new Uint8Array(COOKIE_SECRET_GENERATION_BYTES)
+  crypto.getRandomValues(bytes)
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join(
+    '',
+  )
+}
+
+export type CookieSecretError = 'tooShort' | 'tooLong'
+
+/**
+ * Mirrors the control plane's cookie secret contract: at least 16 Unicode
+ * characters, at most 256 UTF-8 bytes, with no character-set restriction.
+ */
+export function validateCookieSecret(value: string): CookieSecretError | null {
+  if (value === '') {
+    return null
+  }
+  if (Array.from(value).length < OIDC_MIN_COOKIE_SECRET_LENGTH) {
+    return 'tooShort'
+  }
+  if (new TextEncoder().encode(value).length > OIDC_MAX_COOKIE_SECRET_LENGTH) {
+    return 'tooLong'
+  }
+  return null
+}
+
+export type OidcBlockedReason =
+  | 'providerRequired'
+  | 'secretRequired'
+  | 'cookieSecretTooShort'
+  | 'cookieSecretTooLong'
+  | 'accessRulesRequired'
+
+export function resolveOidcBlockedReason(input: {
+  enabled: boolean
+  authMode: string
+  providerId: string | null
+  accessMode: string
+  usableRuleCount: number
+  cookieSecret: { value: string; stored: boolean; cleared: boolean }
+}): OidcBlockedReason | null {
+  // A disabled gate keeps empty and untouched stored secrets saveable, but a
+  // value the operator actively entered still has to be valid: otherwise the
+  // panel would save a malformed secret that only fails when the gate is later
+  // enabled.
+  if (!input.enabled) {
+    if (input.cookieSecret.value === '') {
+      return null
+    }
+    const disabledSecretError = validateCookieSecret(input.cookieSecret.value)
+    if (disabledSecretError === 'tooShort') {
+      return 'cookieSecretTooShort'
+    }
+    if (disabledSecretError === 'tooLong') {
+      return 'cookieSecretTooLong'
+    }
+    return null
+  }
+  if (input.authMode !== 'local' && input.providerId === null) {
+    return 'providerRequired'
+  }
+  if (
+    input.cookieSecret.cleared ||
+    (input.cookieSecret.value === '' && !input.cookieSecret.stored)
+  ) {
+    return 'secretRequired'
+  }
+  const secretError = validateCookieSecret(input.cookieSecret.value)
+  if (secretError === 'tooShort') {
+    return 'cookieSecretTooShort'
+  }
+  if (secretError === 'tooLong') {
+    return 'cookieSecretTooLong'
+  }
+  if (input.accessMode !== 'allow_all' && input.usableRuleCount === 0) {
+    return 'accessRulesRequired'
+  }
+  return null
 }
 
 /** The shape the server describes for a site that never saved OIDC settings. */

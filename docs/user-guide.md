@@ -1350,6 +1350,13 @@ after the token is prepared. See the
 [unified authentication threat model](./unified-auth-threat-model.md) for the
 trust boundaries and residual risks.
 
+A site's OIDC gate keeps its own cookie secret. The console can generate a
+64-character lowercase hex secret (32 random bytes, 256 bits of entropy);
+manual values must be 16–256 characters and at most 256 UTF-8 bytes, with no
+character-set restriction (base64 `+ / =`, spaces/punctuation and non-ASCII are
+accepted). After saving the value is masked — there is no need to keep the
+plaintext locally.
+
 ### Console OIDC (administrators)
 
 **Platform → Console auth → OIDC providers** adds identity providers that only

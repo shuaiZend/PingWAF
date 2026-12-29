@@ -20,16 +20,20 @@ import {
   OIDC_DEFAULT_REDIRECT_PATH,
   OIDC_DEFAULT_SESSION_TTL_SECONDS,
   OIDC_MAX_SESSION_TTL_SECONDS,
+  OIDC_MAX_COOKIE_SECRET_LENGTH,
   OIDC_MIN_COOKIE_SECRET_LENGTH,
   OIDC_MIN_SESSION_TTL_SECONDS,
   OIDC_SECRET_MASK,
 } from '@/api/types'
 import {
   defaultSiteOidc,
+  generateCookieSecret,
   oidcProviderApi,
   oidcProviderKeys,
+  resolveOidcBlockedReason,
   siteOidcApi,
   siteOidcKeys,
+  validateCookieSecret,
 } from '@/api/siteOidc'
 
 const read = (path: string) => readFileSync(resolve(process.cwd(), path), 'utf8')
@@ -142,6 +146,14 @@ describe('site OIDC API contract', () => {
     expect(OIDC_MIN_SESSION_TTL_SECONDS).toBe(60)
     expect(OIDC_MAX_SESSION_TTL_SECONDS).toBe(31536000)
     expect(OIDC_MIN_COOKIE_SECRET_LENGTH).toBe(16)
+    expect(OIDC_MAX_COOKIE_SECRET_LENGTH).toBe(256)
+  })
+
+  it('generates 64 hex characters from 32 random bytes (256 bits)', () => {
+    const secret = generateCookieSecret()
+    expect(secret).toHaveLength(64)
+    expect(secret).toMatch(/^[0-9a-f]{64}$/)
+    expect(generateCookieSecret()).not.toBe(secret)
   })
 
   /** The two enums the API validates against; a drift here is a 400. */
@@ -149,6 +161,147 @@ describe('site OIDC API contract', () => {
     expect(OIDC_ACCESS_MODES).toEqual(['allow_all', 'require_any', 'require_all'])
     expect(OIDC_ACCESS_OPERATORS).toEqual(['eq', 'ne', 'contains', 'in', 'exists'])
     expect(OIDC_ALWAYS_SCOPE).toBe('openid')
+  })
+})
+
+describe('OIDC cookie secret validation and save guard', () => {
+  const secret = (
+    value: string,
+    overrides: Partial<{ stored: boolean; cleared: boolean }> = {},
+  ) => ({
+    value,
+    stored: false,
+    cleared: false,
+    ...overrides,
+  })
+  const base: {
+    enabled: boolean
+    authMode: string
+    providerId: string | null
+    accessMode: string
+    usableRuleCount: number
+    cookieSecret: ReturnType<typeof secret>
+  } = {
+    enabled: false,
+    authMode: 'oidc',
+    providerId: 'provider-1',
+    accessMode: 'allow_all',
+    usableRuleCount: 0,
+    cookieSecret: secret(''),
+  }
+  const resolve = (overrides: Partial<typeof base> = {}) =>
+    resolveOidcBlockedReason({ ...base, ...overrides })
+
+  it('matches the server length contract: 16 characters and 256 UTF-8 bytes', () => {
+    expect(
+      resolve({ enabled: true, cookieSecret: secret('a'.repeat(15)) }),
+    ).toBe('cookieSecretTooShort')
+    expect(
+      resolve({ enabled: true, cookieSecret: secret('a'.repeat(16)) }),
+    ).toBeNull()
+    expect(
+      resolve({ enabled: true, cookieSecret: secret('a'.repeat(256)) }),
+    ).toBeNull()
+    expect(
+      resolve({ enabled: true, cookieSecret: secret('a'.repeat(257)) }),
+    ).toBe('cookieSecretTooLong')
+    // The minimum counts Unicode characters; the maximum counts UTF-8 bytes.
+    expect(validateCookieSecret('密'.repeat(15))).toBe('tooShort')
+    expect(validateCookieSecret('密'.repeat(16))).toBeNull()
+    expect(validateCookieSecret('é'.repeat(128))).toBeNull()
+    expect(validateCookieSecret('é'.repeat(129))).toBe('tooLong')
+  })
+
+  it('accepts any characters, including base64 punctuation and non-ASCII', () => {
+    for (const value of [
+      'abc def ghi jkl mno',
+      'YWJj+ZGVm/Z2hpamtsbW5vcA==',
+      '1234567890!@#$%^&*()',
+      '密钥'.repeat(8),
+    ]) {
+      expect(validateCookieSecret(value), value).toBeNull()
+      expect(
+        resolve({ enabled: true, cookieSecret: secret(value) }),
+        value,
+      ).toBeNull()
+    }
+  })
+
+  it('blocks an actively entered invalid secret while OIDC is disabled', () => {
+    expect(
+      resolve({ enabled: false, cookieSecret: secret('short') }),
+    ).toBe('cookieSecretTooShort')
+    expect(
+      resolve({ enabled: false, cookieSecret: secret('a'.repeat(257)) }),
+    ).toBe('cookieSecretTooLong')
+  })
+
+  it('allows empty, untouched and valid secrets while OIDC is disabled', () => {
+    expect(resolve({ enabled: false, cookieSecret: secret('') })).toBeNull()
+    expect(
+      resolve({
+        enabled: false,
+        cookieSecret: secret('', { stored: true }),
+      }),
+    ).toBeNull()
+    expect(
+      resolve({
+        enabled: false,
+        cookieSecret: secret('a'.repeat(16)),
+      }),
+    ).toBeNull()
+    expect(
+      resolve({
+        enabled: false,
+        cookieSecret: secret('密钥'.repeat(16)),
+      }),
+    ).toBeNull()
+  })
+
+  it('requires a provider and the cookie secret while OIDC is enabled', () => {
+    expect(
+      resolve({
+        enabled: true,
+        providerId: null,
+        cookieSecret: secret('a'.repeat(16)),
+      }),
+    ).toBe('providerRequired')
+    expect(
+      resolve({
+        enabled: true,
+        authMode: 'both',
+        providerId: null,
+        cookieSecret: secret('a'.repeat(16)),
+      }),
+    ).toBe('providerRequired')
+    expect(
+      resolve({
+        enabled: true,
+        authMode: 'local',
+        providerId: null,
+        cookieSecret: secret('a'.repeat(16)),
+      }),
+    ).toBeNull()
+    expect(
+      resolve({ enabled: true, cookieSecret: secret('') }),
+    ).toBe('secretRequired')
+    expect(
+      resolve({
+        enabled: true,
+        cookieSecret: secret('', { stored: true }),
+      }),
+    ).toBeNull()
+  })
+
+  it('blocks enforcing modes with no usable rule', () => {
+    expect(
+      resolve({
+        enabled: true,
+        accessMode: 'require_any',
+        usableRuleCount: 0,
+        cookieSecret: secret('a'.repeat(16)),
+      }),
+    ).toBe('accessRulesRequired')
   })
 })
 
@@ -178,8 +331,9 @@ describe('OidcPanel contract', () => {
     expect(src).not.toContain('useUnsavedGuard(dirty)')
   })
 
-  it('requires a provider while the gate is on', () => {
-    expect(src).toContain('provider_id === null')
+  it('delegates save validation to the shared resolver', () => {
+    expect(src).toContain('resolveOidcBlockedReason')
+    expect(src).toContain('validateCookieSecret')
     expect(src).toContain('pages.oidc.providerRequired')
   })
 
@@ -191,12 +345,26 @@ describe('OidcPanel contract', () => {
     expect(src).toContain('auth_mode: payload.auth_mode')
   })
 
+  it('offers a random cookie secret and validates the manual input', () => {
+    expect(src).toContain('generateCookieSecret()')
+    expect(src).toContain('pages.oidc.cookieSecretGenerate')
+    expect(src).not.toContain('maxLength={OIDC_MAX_COOKIE_SECRET_LENGTH}')
+    expect(src).toContain('setCookieSecretTouched(true)')
+    expect(src).toMatch(
+      /const generateSecret = \(\) => \{[\s\S]*?setCookieSecretTouched\(false\)/,
+    )
+    expect(src).toContain('pages.oidc.cookieSecretTooLong')
+    expect(src).not.toContain('cookieSecretInvalidChars')
+    expect(read('src/api/siteOidc.ts')).not.toContain('/^[A-Za-z0-9_-]*$/')
+    expect(read('src/api/siteOidc.ts')).toContain('TextEncoder')
+  })
+
   it('can drop a stored secret: an emptied field sends "" instead of the mask', () => {
     // Without this a cookie_secret could never be replaced by leaving the
     // field blank.
     expect(src).toContain('cleared')
     expect(src).toContain('state.cleared')
-    expect(src).toContain('cookieSecret.cleared')
+    expect(read('src/api/siteOidc.ts')).toContain('input.cookieSecret.cleared')
   })
 
   /**
@@ -206,7 +374,7 @@ describe('OidcPanel contract', () => {
    */
   it('blocks an enforcing mode with no usable rule', () => {
     expect(src).toContain('accessRulesRequired')
-    expect(src).toContain("access_mode !== 'allow_all'")
+    expect(read('src/api/siteOidc.ts')).toContain("input.accessMode !== 'allow_all'")
   })
 
   /** Half-filled rows are dropped rather than sent, since the API rejects them. */
@@ -221,12 +389,13 @@ describe('site OIDC locale contract', () => {
   const OIDC_KEYS = [
     'saved', 'provider', 'providerPickerHint', 'providerNone',
     'providerRequired', 'cookieSecret', 'cookieSecretHint',
-    'cookieSecretRequired', 'storedSecret', 'endpoints', 'endpointsHint',
+    'cookieSecretRequired', 'cookieSecretGenerate',
+    'storedSecret', 'endpoints', 'endpointsHint',
     'redirectPath', 'logoutPath', 'logoutPathHint', 'redirectUrl',
     'redirectUrlHint', 'cookieName', 'cookieNameHint', 'sessionTtl',
     'sessionTtlHint', 'claims', 'claimsHint', 'addClaim', 'claim', 'header',
     'removeClaim', 'enabled', 'enabledHint', 'secretRequired',
-    'cookieSecretTooShort', 'notes', 'noteOrder', 'notePkce', 'noteExempt',
+    'cookieSecretTooShort', 'cookieSecretTooLong', 'notes', 'noteOrder', 'notePkce', 'noteExempt',
     'access', 'accessHint', 'accessMode', 'addRule', 'ruleClaim',
     'ruleOperator', 'ruleValue', 'accessRulesRequired',
   ]

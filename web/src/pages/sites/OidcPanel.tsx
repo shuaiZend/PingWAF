@@ -7,6 +7,7 @@ import {
   Eye,
   EyeSlash,
   LockSimple,
+  MagicWand,
   Plus,
   ShieldCheck,
   Trash,
@@ -25,8 +26,11 @@ import {
   siteOidcApi,
   siteOidcKeys,
   defaultSiteOidc,
+  generateCookieSecret,
   oidcProviderApi,
   oidcProviderKeys,
+  resolveOidcBlockedReason,
+  validateCookieSecret,
 } from '@/api/siteOidc'
 import { useCanWrite } from '@/hooks'
 import {
@@ -35,7 +39,6 @@ import {
   OIDC_AUTH_MODES,
   OIDC_MAX_ACCESS_RULES,
   OIDC_MAX_SESSION_TTL_SECONDS,
-  OIDC_MIN_COOKIE_SECRET_LENGTH,
   OIDC_MIN_SESSION_TTL_SECONDS,
   OIDC_SECRET_MASK,
   type OidcAccessMode,
@@ -80,6 +83,7 @@ export function OidcPanel() {
     stored: false,
     cleared: false,
   })
+  const [cookieSecretTouched, setCookieSecretTouched] = useState(false)
   const [dirty, setDirty] = useState(false)
   const [revealed, setRevealed] = useState<{ cookie: boolean }>({ cookie: false })
 
@@ -109,6 +113,7 @@ export function OidcPanel() {
       setClaims(serverConfig.claims_to_headers)
       setRules(serverConfig.access_rules)
       setCookieSecret(secretFrom(serverConfig.cookie_secret))
+      setCookieSecretTouched(false)
       setDirty(false)
       setRevealed({ cookie: false })
     } else if (loadFailed) {
@@ -117,6 +122,7 @@ export function OidcPanel() {
       setClaims([])
       setRules([])
       setCookieSecret({ value: '', stored: false, cleared: false })
+      setCookieSecretTouched(false)
       setDirty(false)
     }
   }
@@ -170,6 +176,12 @@ export function OidcPanel() {
       part.value === undefined ? part : { ...part, cleared: part.value === '' }
     setCookieSecret((current) => ({ ...current, ...next }))
     setDirty(true)
+  }
+
+  const generateSecret = () => {
+    patchSecret({ value: generateCookieSecret(), cleared: false })
+    setCookieSecretTouched(false)
+    setRevealed({ cookie: true })
   }
 
   const toggleReveal = () => {
@@ -232,6 +244,7 @@ export function OidcPanel() {
       setClaims(saved.claims_to_headers)
       setRules(saved.access_rules)
       setCookieSecret(secretFrom(saved.cookie_secret))
+      setCookieSecretTouched(false)
       setDirty(false)
       setRevealed({ cookie: false })
       toast.success(t('pages.oidc.saved'))
@@ -242,37 +255,44 @@ export function OidcPanel() {
   useRegisterUnsaved(dirty)
 
   // Mirrors the control plane's enabled guard, in the same order.
-  const effectiveCookieSecret = cookieSecret.cleared
-    ? ''
-    : cookieSecret.value !== ''
-      ? cookieSecret.value
-      : cookieSecret.stored
-        ? 'x'.repeat(OIDC_MIN_COOKIE_SECRET_LENGTH)
-        : ''
-  const enforcing =
-    config !== null && config.access_mode !== 'allow_all'
   const usableRuleCount = rules.filter(
     (rule) =>
       rule.claim.trim() !== '' &&
       (rule.operator === 'exists' || rule.value.trim() !== ''),
   ).length
-  const blockedReason = config?.enabled
-    ? // A `local` site has no provider, so requiring one would make the mode
-      // impossible to save.
-      config.auth_mode !== 'local' && config.provider_id === null
-      ? t('pages.oidc.providerRequired')
-      : // No client_secret requirement: a public client (PKCE only) has
-        // none, and the control plane accepts that.
-        cookieSecret.cleared || (cookieSecret.value === '' && !cookieSecret.stored)
-        ? t('pages.oidc.secretRequired')
-        : effectiveCookieSecret.length < OIDC_MIN_COOKIE_SECRET_LENGTH
-          ? t('pages.oidc.cookieSecretTooShort')
-          : // An enforcing mode with no usable rule denies everyone,
-            // including the operator; the API refuses it too.
-            enforcing && usableRuleCount === 0
-            ? t('pages.oidc.accessRulesRequired')
-            : undefined
-    : undefined
+  const cookieSecretErrorCode = validateCookieSecret(cookieSecret.value)
+  let cookieSecretError: string | undefined
+  // An empty or untouched field stays valid while disabled; an actively
+  // entered non-empty value is validated even before the gate is enabled.
+  if (cookieSecretTouched) {
+    if (cookieSecretErrorCode === 'tooShort') {
+      cookieSecretError = t('pages.oidc.cookieSecretTooShort')
+    } else if (cookieSecretErrorCode === 'tooLong') {
+      cookieSecretError = t('pages.oidc.cookieSecretTooLong')
+    }
+  }
+  const blockedReasonCode = config
+    ? resolveOidcBlockedReason({
+        enabled: config.enabled,
+        authMode: config.auth_mode,
+        providerId: config.provider_id,
+        accessMode: config.access_mode,
+        usableRuleCount,
+        cookieSecret,
+      })
+    : null
+  let blockedReason: string | undefined
+  if (blockedReasonCode === 'providerRequired') {
+    blockedReason = t('pages.oidc.providerRequired')
+  } else if (blockedReasonCode === 'secretRequired') {
+    blockedReason = t('pages.oidc.secretRequired')
+  } else if (blockedReasonCode === 'cookieSecretTooShort') {
+    blockedReason = t('pages.oidc.cookieSecretTooShort')
+  } else if (blockedReasonCode === 'cookieSecretTooLong') {
+    blockedReason = t('pages.oidc.cookieSecretTooLong')
+  } else if (blockedReasonCode === 'accessRulesRequired') {
+    blockedReason = t('pages.oidc.accessRulesRequired')
+  }
 
   return (
     <div>
@@ -410,38 +430,52 @@ export function OidcPanel() {
                     {t('pages.oidc.manageProviders')}
                   </Link>
                 )}
-                <Input
-                  label={t('pages.oidc.cookieSecret')}
-                  type={revealed.cookie ? 'text' : 'password'}
-                  value={cookieSecret.value}
-                  disabled={!canWrite}
-                  autoComplete="new-password"
-                  hint={t('pages.oidc.cookieSecretHint')}
-                  placeholder={
-                    cookieSecret.stored
-                      ? t('pages.oidc.storedSecret')
-                      : t('pages.oidc.cookieSecretRequired')
-                  }
-                  suffixIcon={
-                    <button
-                      type="button"
-                      onClick={toggleReveal}
-                      aria-label={
-                        revealed.cookie
-                          ? t('auth.hidePassword')
-                          : t('auth.showPassword')
-                      }
-                      className="transition-colors hover:text-fg"
-                    >
-                      {revealed.cookie ? (
-                        <EyeSlash weight="duotone" />
-                      ) : (
-                        <Eye weight="duotone" />
-                      )}
-                    </button>
-                  }
-                  onChange={(e) => patchSecret({ value: e.target.value })}
-                />
+                <div className="flex items-start gap-2">
+                  <Input
+                    label={t('pages.oidc.cookieSecret')}
+                    type={revealed.cookie ? 'text' : 'password'}
+                    value={cookieSecret.value}
+                    disabled={!canWrite}
+                    autoComplete="new-password"
+                    hint={t('pages.oidc.cookieSecretHint')}
+                    error={cookieSecretError}
+                    placeholder={
+                      cookieSecret.stored
+                        ? t('pages.oidc.storedSecret')
+                        : t('pages.oidc.cookieSecretRequired')
+                    }
+                    containerClassName="flex-1"
+                    suffixIcon={
+                      <button
+                        type="button"
+                        onClick={toggleReveal}
+                        aria-label={
+                          revealed.cookie
+                            ? t('auth.hidePassword')
+                            : t('auth.showPassword')
+                        }
+                        className="transition-colors hover:text-fg"
+                      >
+                        {revealed.cookie ? (
+                          <EyeSlash weight="duotone" />
+                        ) : (
+                          <Eye weight="duotone" />
+                        )}
+                      </button>
+                    }
+                    onChange={(e) => patchSecret({ value: e.target.value })}
+                    onBlur={() => setCookieSecretTouched(true)}
+                  />
+                  <Button
+                    variant="secondary"
+                    disabled={!canWrite}
+                    onClick={generateSecret}
+                    icon={<MagicWand weight="duotone" className="h-4 w-4" />}
+                    className="mt-6"
+                  >
+                    {t('pages.oidc.cookieSecretGenerate')}
+                  </Button>
+                </div>
               </CardBody>
             </Card>
 
