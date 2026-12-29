@@ -8,9 +8,9 @@ the gate that keeps them in step.
 
 What it compares
 ----------------
-* Every `.route(...)` registered by `pingwaf-server/src/api/*.rs`, with the HTTP
-  methods taken from the method-router chain (`get(a).post(b)`) and the path
-  from the first string literal.
+* Every `.route(...)` registered by `pingwaf-server/src/api/**/*.rs`, with the
+  HTTP methods taken from the method-router chain (`get(a).post(b)`) and the
+  path from the first string literal.
 * Every `### METHOD /path` heading in `docs/api.md`.
 
 Before comparing, both sides are normalised: path parameters collapse to `{}`
@@ -205,7 +205,7 @@ def main() -> int:
 
     registered: dict[tuple[str, str], tuple[str, int]] = {}
     duplicates: list[tuple[str, str, str, int, str, int]] = []
-    for source in sorted(API_DIR.glob("*.rs")):
+    for source in sorted(API_DIR.rglob("*.rs")):
         for method, route_path, name, line in parse_routes(source):
             key = (method, route_path)
             if key in registered:
