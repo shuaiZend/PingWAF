@@ -1293,8 +1293,11 @@ authentication**:
    agents need a tunnel/port-forward or a control-plane-local agent.
 3. Register the single callback `<portal-origin>/login/oidc/callback` with the
    external OIDC provider.
-4. On each application site select the generated **PingWAF Unified Auth**
-   provider under its OIDC configuration. Application callbacks must use HTTPS
+4. On each application site turn on **Use unified authentication portal** in
+   its OIDC configuration; the managed provider is selected internally and the
+   panel shows the actual authentication source configured for the portal.
+   Turning the switch off restores the previously selected external provider
+   (remembered per site in this browser). Application callbacks must use HTTPS
    (HTTP is limited to loopback development); set an explicit `redirect_url`
    when TLS terminates at Nginx/a load balancer or a non-default port is used.
 5. Password sign-in uses deployment visitor accounts: create them and grant
@@ -1331,8 +1334,9 @@ authentication**:
    such requests share one rate-limit bucket. The portal's own rate limits only
    supplement, not replace, coarse login throttling at the ingress.
 
-Unified authentication cannot be disabled while sites still reference its
-built-in provider; switch or disable their OIDC gate first. Unified-auth
+Unified authentication cannot be disabled while an enabled site OIDC gate
+whose mode includes the provider flow (`oidc` or `both`) still uses its
+built-in provider; switch it to local or disable its OIDC gate first. Unified-auth
 settings are part of configuration versions and encrypted backups: config
 versions/API output redact `client_secret` and `private_key_der_b64`, and
 rolling back a redacted version preserves the live values; encrypted backups

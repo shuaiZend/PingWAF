@@ -34,6 +34,18 @@ verbatim for reference and attribution, and is not maintained here.
   output is reported as a prefix instead of inspected. Credit: Ugur Celik
   (ucsurf).
 
+### Changed
+
+- **Unified authentication portal source selection.** The managed
+  **PingWAF Unified Auth** provider is hidden from the provider picker; sites
+  now turn on **Use unified authentication portal** under their OIDC
+  configuration, and the panel shows the actual external identity provider or
+  visitor-account source. Turning the switch off restores the previously
+  selected provider from browser storage. `/api/v1/unified-auth` returns
+  `unified_site_ids` for enabled OIDC-capable sites only, and disabling the
+  portal is refused only while such a site still uses the built-in provider
+  (disabled or local-only gates no longer block disabling).
+
 ### Fixed
 
 - **gRPC certificate lifecycle is independent from the console HTTPS

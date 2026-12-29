@@ -3466,6 +3466,8 @@ export interface UnifiedAuthSettings {
   auth_mode: UnifiedAuthMode
   provider_id: string | null
   builtin_provider_id: string
+  /** Enabled OIDC-capable sites currently referencing the built-in unified provider. */
+  unified_site_ids: string[]
   callback_url: string
   local_login_enabled: boolean
   oidc_login_enabled: boolean

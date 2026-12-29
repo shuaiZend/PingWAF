@@ -86,6 +86,9 @@ export function OidcProvidersCard({ canWrite }: { canWrite: boolean }) {
     queryFn: oidcProviderApi.list,
     retry: false,
   })
+  // The generated unified-auth provider is an internal implementation detail;
+  // the card only manages real external identity providers.
+  const providers = (list.data ?? []).filter((provider) => !provider.managed)
 
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: oidcProviderKeys.all })
@@ -207,9 +210,9 @@ export function OidcProvidersCard({ canWrite }: { canWrite: boolean }) {
             onRetry={() => void list.refetch()}
             retrying={list.isFetching}
           />
-        ) : list.data && list.data.length > 0 ? (
+        ) : providers.length > 0 ? (
           <ul className="flex flex-col">
-            {list.data.map((provider) => (
+            {providers.map((provider) => (
               <li
                 key={provider.id}
                 className="flex items-center justify-between gap-3 border-b border-border py-3 last:border-b-0"
@@ -219,11 +222,6 @@ export function OidcProvidersCard({ canWrite }: { canWrite: boolean }) {
                     <span className="truncate text-sm font-medium text-fg-strong">
                       {provider.name}
                     </span>
-                    {provider.managed && (
-                      <Badge tone="neutral">
-                        {t('pages.account.oidcProviderManaged')}
-                      </Badge>
-                    )}
                     {!provider.enabled && (
                       <Badge tone="neutral">
                         {t('pages.account.oidcProviderDisabled')}
@@ -241,7 +239,7 @@ export function OidcProvidersCard({ canWrite }: { canWrite: boolean }) {
                     {provider.issuer}
                   </span>
                 </div>
-                {canWrite && !provider.managed && (
+                {canWrite && (
                   <div className="flex shrink-0 items-center gap-1">
                     <Button
                       size="sm"

@@ -26,7 +26,7 @@ use ring::rand::SystemRandom;
 use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, QueryFilter, Set, TransactionTrait,
+    EntityTrait, QueryFilter, QueryOrder, Set, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -227,6 +227,9 @@ pub struct UnifiedAuthView {
     pub auth_mode: String,
     pub provider_id: Option<Uuid>,
     pub builtin_provider_id: Uuid,
+    /// Sites whose OIDC configuration currently references the built-in
+    /// provider, so the console can default visitor grants without guessing.
+    pub unified_site_ids: Vec<Uuid>,
     pub callback_url: String,
     pub local_login_enabled: bool,
     pub oidc_login_enabled: bool,
@@ -425,7 +428,8 @@ async fn get_settings(
     _admin: AdminUser,
 ) -> Result<Json<UnifiedAuthView>, ApiError> {
     let settings = load_settings_or_default(&state).await?;
-    Ok(Json(view_of(&settings)))
+    let unified_site_ids = active_unified_sites(&state).await?;
+    Ok(Json(view_of(&settings, unified_site_ids)))
 }
 
 async fn update_settings(
@@ -500,7 +504,7 @@ async fn update_settings(
 
     ensure_portal_material(&mut settings)?;
     if was_enabled && !settings.enabled {
-        let sites = referencing_sites(&state, *BUILTIN_PROVIDER_ID).await?;
+        let sites = active_unified_sites(&state).await?;
         if !sites.is_empty() {
             return Err(ApiError::Conflict(format!(
                 "{} site(s) still use the unified auth provider; switch or disable their OIDC gate first",
@@ -561,15 +565,19 @@ async fn update_settings(
         state.unified_auth.stop().await;
     }
 
+    let unified_site_ids = active_unified_sites(&state).await?;
     for site_id in referencing_sites(&state, *BUILTIN_PROVIDER_ID).await? {
         crate::grpc::notify_config_changed(&state, site_id, Some(&admin.email))
             .await;
     }
 
-    Ok(Json(view_of(&settings)))
+    Ok(Json(view_of(&settings, unified_site_ids)))
 }
 
-fn view_of(settings: &PortalSettings) -> UnifiedAuthView {
+fn view_of(
+    settings: &PortalSettings,
+    unified_site_ids: Vec<Uuid>,
+) -> UnifiedAuthView {
     let issuer = settings.issuer();
     let auth_mode = if settings.auth_mode.is_empty() {
         "both".to_string()
@@ -585,6 +593,7 @@ fn view_of(settings: &PortalSettings) -> UnifiedAuthView {
         auth_mode,
         provider_id: settings.provider_id,
         builtin_provider_id: *BUILTIN_PROVIDER_ID,
+        unified_site_ids,
         callback_url: if issuer.is_empty() {
             String::new()
         } else {
@@ -1118,6 +1127,35 @@ async fn referencing_sites(
         .all(&state.db)
         .await?;
     Ok(rows.into_iter().map(|row| row.site_id).collect())
+}
+
+fn uses_unified_auth(
+    enabled: bool,
+    provider_id: Option<Uuid>,
+    auth_mode: &str,
+) -> bool {
+    enabled
+        && provider_id == Some(*BUILTIN_PROVIDER_ID)
+        && site_oidc::AuthMode::parse(auth_mode)
+            .is_some_and(|mode| mode.allows_oidc())
+}
+
+/// Sites that currently enforce the unified-auth portal: enabled OIDC gates
+/// whose mode includes the provider flow. Disabled sites and local-only gates
+/// that happen to retain the built-in provider id are not included.
+async fn active_unified_sites(state: &AppState) -> Result<Vec<Uuid>, ApiError> {
+    let rows = site_oidc::Entity::find()
+        .filter(site_oidc::Column::ProviderId.eq(*BUILTIN_PROVIDER_ID))
+        .order_by_asc(site_oidc::Column::SiteId)
+        .all(&state.db)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| {
+            uses_unified_auth(row.enabled, row.provider_id, &row.auth_mode)
+        })
+        .map(|row| row.site_id)
+        .collect())
 }
 
 fn html_escape(value: &str) -> String {
@@ -3063,10 +3101,22 @@ mod tests {
 
     #[test]
     fn default_view_reports_both_login_methods() {
-        let view = view_of(&PortalSettings::default());
+        let view = view_of(&PortalSettings::default(), Vec::new());
         assert_eq!(view.auth_mode, "both");
         assert!(view.local_login_enabled);
         assert!(view.oidc_login_enabled);
+        assert!(view.unified_site_ids.is_empty());
+    }
+
+    #[test]
+    fn active_unified_sites_require_enabled_oidc_capable_mode() {
+        let builtin = Some(*BUILTIN_PROVIDER_ID);
+        assert!(uses_unified_auth(true, builtin, "oidc"));
+        assert!(uses_unified_auth(true, builtin, "both"));
+        assert!(!uses_unified_auth(false, builtin, "oidc"));
+        assert!(!uses_unified_auth(true, builtin, "local"));
+        assert!(!uses_unified_auth(true, Some(Uuid::new_v4()), "oidc"));
+        assert!(!uses_unified_auth(true, None, "both"));
     }
 
     #[test]
@@ -3190,5 +3240,188 @@ mod tests {
         )
         .unwrap();
         assert!(!token.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL via PINGWAF_TEST_DATABASE_URL"]
+    async fn disable_conflict_and_unified_site_ids_follow_enabled_oidc_capable_gates(
+    ) {
+        use crate::auth::AuthUser;
+        use crate::models::role;
+        use sea_orm::{ConnectOptions, Database};
+
+        let url = std::env::var("PINGWAF_TEST_DATABASE_URL").unwrap();
+        let mut opts = ConnectOptions::new(url);
+        opts.max_connections(1)
+            .min_connections(1)
+            .sqlx_logging(false);
+        let db = Database::connect(opts).await.unwrap();
+        db.execute_unprepared(
+            "CREATE TEMP TABLE instance_settings (
+                key text PRIMARY KEY, value text NOT NULL,
+                updated_at timestamptz NOT NULL
+            )",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared(
+            "CREATE TEMP TABLE oidc_providers (
+                id uuid PRIMARY KEY, name text NOT NULL,
+                enabled boolean NOT NULL, issuer text NOT NULL,
+                client_id text NOT NULL, client_secret text NOT NULL,
+                scopes jsonb NOT NULL, created_at timestamptz NOT NULL,
+                updated_at timestamptz NOT NULL
+            )",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared(
+            "CREATE TEMP TABLE visitor_auth_states (
+                id text PRIMARY KEY, kind text NOT NULL,
+                site_id text NOT NULL, visitor_id uuid,
+                payload jsonb NOT NULL, expires_at timestamptz NOT NULL,
+                created_at timestamptz NOT NULL
+            )",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared(
+            "CREATE TEMP TABLE site_oidc (
+                id uuid PRIMARY KEY, site_id uuid NOT NULL UNIQUE,
+                enabled boolean NOT NULL, provider_id uuid,
+                cookie_secret text NOT NULL, redirect_path text NOT NULL,
+                logout_path text NOT NULL, redirect_url text NOT NULL,
+                cookie_name text NOT NULL, session_ttl_seconds integer NOT NULL,
+                claims_to_headers jsonb NOT NULL, auth_mode text NOT NULL,
+                access_mode text NOT NULL, access_rules jsonb NOT NULL,
+                created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL,
+                path text NOT NULL, match_type text NOT NULL
+            )",
+        )
+        .await
+        .unwrap();
+
+        let settings = PortalSettings {
+            enabled: true,
+            public_url: "https://sso.pingwaf.local".into(),
+            auth_mode: "local".into(),
+            ..Default::default()
+        };
+        save_settings(&db, &settings).await.unwrap();
+
+        let insert_site = |site_id: Uuid,
+                           enabled: bool,
+                           provider_id: Option<Uuid>,
+                           auth_mode: &str| {
+            let now = Utc::now();
+            site_oidc::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                site_id: Set(site_id),
+                enabled: Set(enabled),
+                provider_id: Set(provider_id),
+                cookie_secret: Set("0123456789abcdef".to_string()),
+                redirect_path: Set("/oauth2/callback".to_string()),
+                logout_path: Set(String::new()),
+                redirect_url: Set(String::new()),
+                cookie_name: Set("pingap_oidc".to_string()),
+                session_ttl_seconds: Set(43_200),
+                claims_to_headers: Set(json!([])),
+                auth_mode: Set(auth_mode.to_string()),
+                access_mode: Set("allow_all".to_string()),
+                access_rules: Set(json!([])),
+                created_at: Set(now),
+                updated_at: Set(now),
+                path: Set(String::new()),
+                match_type: Set("prefix".to_string()),
+            }
+        };
+
+        let builtin = Some(*BUILTIN_PROVIDER_ID);
+        let enabled_oidc = Uuid::new_v4();
+        let enabled_both = Uuid::new_v4();
+        let disabled_oidc = Uuid::new_v4();
+        let local_oidc = Uuid::new_v4();
+        let foreign_provider = Uuid::new_v4();
+        let enabled_oidc_row = insert_site(enabled_oidc, true, builtin, "oidc")
+            .insert(&db)
+            .await
+            .unwrap();
+        let enabled_both_row = insert_site(enabled_both, true, builtin, "both")
+            .insert(&db)
+            .await
+            .unwrap();
+        for row in [
+            insert_site(disabled_oidc, false, builtin, "oidc"),
+            insert_site(local_oidc, true, builtin, "local"),
+            insert_site(Uuid::new_v4(), true, Some(foreign_provider), "oidc"),
+        ] {
+            row.insert(&db).await.unwrap();
+        }
+
+        let state = AppState::new(
+            db.clone(),
+            crate::config::ServerConfig::default(),
+            crate::grpc::AgentRegistry::new(),
+        );
+        let admin = AdminUser(AuthUser::new(
+            Uuid::new_v4(),
+            "admin@example.com",
+            role::ADMIN,
+        ));
+
+        let Json(view) = get_settings(State(state.clone()), admin.clone())
+            .await
+            .unwrap();
+        assert_eq!(view.unified_site_ids.len(), 2);
+        assert!(view.unified_site_ids.contains(&enabled_oidc));
+        assert!(view.unified_site_ids.contains(&enabled_both));
+
+        let blocked = update_settings(
+            State(state.clone()),
+            admin.clone(),
+            Json(UpdateUnifiedAuthRequest {
+                enabled: Some(false),
+                domain: None,
+                auth_mode: None,
+                provider_id: None,
+            }),
+        )
+        .await;
+        assert!(
+            matches!(blocked, Err(ApiError::Conflict(_))),
+            "enabled oidc/both gates must still block disabling the portal"
+        );
+
+        // Make the remaining built-in references non-blocking: one disabled
+        // gate and one enabled local-only gate.
+        let mut active: site_oidc::ActiveModel = enabled_oidc_row.into();
+        active.enabled = Set(false);
+        active.update(&db).await.unwrap();
+        let mut active: site_oidc::ActiveModel = enabled_both_row.into();
+        active.auth_mode = Set("local".to_string());
+        active.update(&db).await.unwrap();
+        let Json(empty_view) =
+            get_settings(State(state.clone()), admin.clone())
+                .await
+                .unwrap();
+        assert!(empty_view.unified_site_ids.is_empty());
+
+        let Json(disabled) = update_settings(
+            State(state.clone()),
+            admin.clone(),
+            Json(UpdateUnifiedAuthRequest {
+                enabled: Some(false),
+                domain: None,
+                auth_mode: None,
+                provider_id: None,
+            }),
+        )
+        .await
+        .expect("disabled and local gates must not block disabling the portal");
+        assert!(!disabled.enabled);
+        assert!(disabled.unified_site_ids.is_empty());
+        // Keep the still referencing rows clear of the notify task's path by
+        // ensuring they remain filtered; temp tables disappear with `db`.
+        drop(db);
     }
 }

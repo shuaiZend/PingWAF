@@ -11,8 +11,10 @@ and the tests that exercise them.
 In scope:
 
 - Portal login (local visitor password and/or one external OIDC provider).
-- Portal acting as an OIDC Provider for application sites that use the
-  built-in **PingWAF Unified Auth** provider.
+- Portal acting as an OIDC Provider for application sites that enable the
+  **Use unified authentication portal** switch in their OIDC configuration
+  (internally mapped to the managed built-in provider, which is not selectable
+  from the provider picker).
 - Per-site client credentials, sessions, authorization codes, external OIDC
   state, CSRF cookies, cookies and rate limits.
 - Configuration storage, config versions and encrypted backups.

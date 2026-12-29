@@ -83,9 +83,10 @@ register with the provider. Configure it under **Security Assets → Site auth �
 Unified authentication**: set the public portal origin (HTTPS outside
 localhost), choose Password, OIDC, or both, and point a normal PingWAF site's
 upstream at the loopback portal listener (`127.0.0.1:9081` by default;
-`PINGWAF_UNIFIED_AUTH_ADDR` overrides it). Application sites then select the
-built-in **PingWAF Unified Auth** provider. The external IdP only needs
-`<portal-origin>/login/oidc/callback`.
+`PINGWAF_UNIFIED_AUTH_ADDR` overrides it). Application sites then turn on
+**Use unified authentication portal** in their OIDC configuration; the managed
+provider is selected internally and the panel shows the actual authentication
+source. The external IdP only needs `<portal-origin>/login/oidc/callback`.
 
 The listener binds loopback only. Its rate limiter trusts `X-Real-IP`, then
 the right-most `X-Forwarded-For` hop, only from a loopback peer — the fronting

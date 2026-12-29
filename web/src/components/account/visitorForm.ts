@@ -24,6 +24,13 @@ export const EMPTY_VISITOR_FORM: VisitorFormState = {
   siteIds: [],
 }
 
+export function newVisitorForm(defaultSiteIds: string[] = []): VisitorFormState {
+  return {
+    ...EMPTY_VISITOR_FORM,
+    siteIds: [...new Set(defaultSiteIds)],
+  }
+}
+
 export function visitorFormFrom(visitor: Visitor): VisitorFormState {
   return {
     email: visitor.email,

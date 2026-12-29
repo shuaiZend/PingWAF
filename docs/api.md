@@ -4918,12 +4918,15 @@ never returned.
   "auth_mode": "both",
   "provider_id": "11111111-1111-4111-8111-111111111111",
   "builtin_provider_id": "9e770000-0000-4000-8000-0000000000a1",
+  "unified_site_ids": ["22222222-2222-4222-8222-222222222222"],
   "callback_url": "https://sso.pingwaf.local/login/oidc/callback",
   "local_login_enabled": true,
   "oidc_login_enabled": true,
   "internal_upstream": "http://127.0.0.1:9081"
 }
 ```
+
+`unified_site_ids` lists enabled sites whose OIDC gate mode includes the provider flow (`oidc` or `both`) and currently references the built-in provider; disabled gates and local-only gates that retain the internal provider id are excluded.
 
 ### PUT /unified-auth
 
@@ -4947,7 +4950,8 @@ method/provider/issuer/origin changes revoke affected portal sessions.
 **Response (200):** same shape as `GET /unified-auth`.
 
 Errors: `400 bad_request` for invalid origin/provider/issuer; `409 conflict`
-when disabling the portal while sites still reference the built-in provider
+when disabling the portal while an enabled site OIDC gate whose mode includes
+the provider flow (`oidc` or `both`) still uses the built-in provider
 (`N site(s) still use the unified auth provider; switch or disable their OIDC
 gate first`).
 

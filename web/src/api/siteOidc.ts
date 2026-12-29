@@ -1,9 +1,11 @@
 import { apiClient } from './client'
+import { webStorage } from '@/lib/storage'
 import type {
   CreateOidcProviderRequest,
   CreateVisitorRequest,
   OidcProvider,
   SiteOidc,
+  UnifiedAuthSettings,
   UpdateOidcProviderRequest,
   UpdateOidcRequest,
   UpdateVisitorRequest,
@@ -155,6 +157,120 @@ export function resolveOidcBlockedReason(input: {
     return 'accessRulesRequired'
   }
   return null
+}
+
+export interface UnifiedAuthProviderSwitchState {
+  providerId: string | null
+  previousProviderId: string | null
+}
+
+export function toggleUnifiedAuthProvider(
+  state: UnifiedAuthProviderSwitchState,
+  checked: boolean,
+  builtinProviderId: string,
+  availableProviderIds: Iterable<string>,
+): UnifiedAuthProviderSwitchState {
+  if (checked) {
+    const previousProviderId =
+      state.providerId === builtinProviderId
+        ? state.previousProviderId
+        : state.providerId
+    return { providerId: builtinProviderId, previousProviderId }
+  }
+  if (state.providerId !== builtinProviderId) {
+    return { providerId: state.providerId, previousProviderId: null }
+  }
+  const available = new Set(availableProviderIds)
+  const previous = state.previousProviderId
+  const canRestore =
+    previous !== null &&
+    previous !== builtinProviderId &&
+    available.has(previous)
+  return {
+    providerId: canRestore ? previous : null,
+    previousProviderId: null,
+  }
+}
+
+const PREVIOUS_UNIFIED_PROVIDER_PREFIX =
+  'pingwaf:oidc:previous-unified-provider:'
+
+/** Remembers the external provider before unified auth was switched on. */
+export function loadPreviousUnifiedProvider(siteId: string): string | null {
+  if (!siteId) {
+    return null
+  }
+  try {
+    return webStorage()?.getItem(`${PREVIOUS_UNIFIED_PROVIDER_PREFIX}${siteId}`) || null
+  } catch {
+    return null
+  }
+}
+
+export function savePreviousUnifiedProvider(
+  siteId: string,
+  providerId: string | null,
+): void {
+  if (!siteId) {
+    return
+  }
+  try {
+    const storage = webStorage()
+    if (!storage) {
+      return
+    }
+    const key = `${PREVIOUS_UNIFIED_PROVIDER_PREFIX}${siteId}`
+    if (providerId) {
+      storage.setItem(key, providerId)
+    } else {
+      storage.removeItem(key)
+    }
+  } catch {
+    // Storage can be unavailable in private browsing/SSR; the switch still
+    // works in memory for the current render.
+  }
+}
+
+export type UnifiedAuthSourceStatus =
+  | { kind: 'unknown' }
+  | { kind: 'portalDisabled' }
+  | { kind: 'providerDisabled' }
+  | { kind: 'local' }
+  | { kind: 'oidc'; providerName: string | null }
+  | { kind: 'both'; providerName: string | null }
+
+export function resolveUnifiedAuthSource(
+  settings:
+    | Pick<UnifiedAuthSettings, 'enabled' | 'auth_mode' | 'provider_id'>
+    | null
+    | undefined,
+  providers: Pick<OidcProvider, 'id' | 'name' | 'enabled'>[],
+): UnifiedAuthSourceStatus {
+  if (!settings) {
+    return { kind: 'unknown' }
+  }
+  if (!settings.enabled) {
+    return { kind: 'portalDisabled' }
+  }
+  if (settings.auth_mode === 'local') {
+    return { kind: 'local' }
+  }
+  const provider = settings.provider_id
+    ? providers.find((candidate) => candidate.id === settings.provider_id)
+    : undefined
+  if (!provider) {
+    if (settings.auth_mode === 'both') {
+      return { kind: 'both', providerName: null }
+    }
+    return { kind: 'oidc', providerName: null }
+  }
+  if (!provider.enabled) {
+    return { kind: 'providerDisabled' }
+  }
+  if (settings.auth_mode === 'both') {
+    return { kind: 'both', providerName: provider.name }
+  }
+  return { kind: 'oidc', providerName: provider.name }
 }
 
 /** The shape the server describes for a site that never saved OIDC settings. */

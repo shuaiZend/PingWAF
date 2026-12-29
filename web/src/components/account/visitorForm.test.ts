@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { Visitor } from '@/api/types'
 import {
   createVisitorPayload,
+  newVisitorForm,
   updateVisitorPayload,
   visitorFormFrom,
 } from './visitorForm'
@@ -18,6 +19,12 @@ const visitor: Visitor = {
 }
 
 describe('visitor form payloads', () => {
+  it('defaults unified-auth sites as checked when creating a visitor', () => {
+    const form = newVisitorForm(['site-1', 'site-2', 'site-1'])
+    expect(form.siteIds).toEqual(['site-1', 'site-2'])
+    expect(newVisitorForm().siteIds).toEqual([])
+  })
+
   it('round-trips the remark into the edit form', () => {
     expect(visitorFormFrom(visitor).remark).toBe('Night-shift reviewer')
   })

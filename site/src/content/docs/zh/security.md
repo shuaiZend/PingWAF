@@ -54,7 +54,7 @@ PingWAF 位于其所保护应用的请求路径上，因此它自身的安全漏
 authentication** 中启用：填写门户的公开 origin（localhost 之外必须使用 HTTPS），选择
 Password、OIDC 或 both，并让一个普通 PingWAF 站点的 upstream 指向环回地址上的门户
 监听器（默认 `127.0.0.1:9081`，可用 `PINGWAF_UNIFIED_AUTH_ADDR` 覆盖）。应用站点随后
-在 OIDC 配置中选择内置的 **PingWAF Unified Auth** Provider。外部 IdP 只需注册
+在 OIDC 配置中打开 **使用统一认证门户** 开关；内置 Provider 由系统内部关联，页面会显示实际认证源。外部 IdP 只需注册
 `<portal-origin>/login/oidc/callback`。
 
 监听器只绑定环回地址。它的限流器仅对 loopback 对端信任 `X-Real-IP`（其次是

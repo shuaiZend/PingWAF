@@ -15,11 +15,12 @@ import { Textarea } from '@/components/ui/Textarea'
 import { useToast } from '@/components/ui/Toast'
 import { visitorApi, visitorKeys } from '@/api/siteOidc'
 import { sitesApi, siteKeys } from '@/api/sites'
+import { unifiedAuthApi, unifiedAuthKeys } from '@/api/unifiedAuth'
 import type { Visitor } from '@/api/types'
 import {
-  EMPTY_VISITOR_FORM as EMPTY_FORM,
   VISITOR_REMARK_MAX_LENGTH,
   createVisitorPayload,
+  newVisitorForm,
   updateVisitorPayload,
   visitorFormFrom as formFrom,
   type VisitorFormState as FormState,
@@ -46,7 +47,7 @@ export function VisitorsCard({ canWrite }: { canWrite: boolean }) {
   const toast = useToast()
   const [editing, setEditing] = useState<Visitor | null>(null)
   const [creating, setCreating] = useState(false)
-  const [form, setForm] = useState<FormState>(EMPTY_FORM)
+  const [form, setForm] = useState<FormState>(newVisitorForm())
   const [confirming, setConfirming] = useState<Visitor | null>(null)
 
   const visitorsQuery = useQuery({
@@ -62,6 +63,12 @@ export function VisitorsCard({ canWrite }: { canWrite: boolean }) {
     retry: false,
   })
   const sites = sitesQuery.data?.items ?? []
+  const unifiedAuthQuery = useQuery({
+    queryKey: unifiedAuthKeys.all,
+    queryFn: unifiedAuthApi.get,
+    retry: false,
+  })
+  const unifiedSiteIds = unifiedAuthQuery.data?.unified_site_ids ?? []
 
   const invalidate = () =>
     queryClient.invalidateQueries({ queryKey: visitorKeys.all })
@@ -96,7 +103,7 @@ export function VisitorsCard({ canWrite }: { canWrite: boolean }) {
   })
 
   const openCreate = () => {
-    setForm(EMPTY_FORM)
+    setForm(newVisitorForm(unifiedSiteIds))
     setCreating(true)
   }
 

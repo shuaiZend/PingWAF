@@ -44,7 +44,7 @@ PingWAF は保護対象アプリケーションのリクエスト経路に位置
 公開ポータルの origin（localhost 以外は HTTPS 必須）を入力して Password・OIDC・both
 を選択し、通常の PingWAF サイトの upstream をループバック上のポータルリスナー
 （既定 `127.0.0.1:9081`、`PINGWAF_UNIFIED_AUTH_ADDR` で変更可）に向けます。各アプリ
-サイトは組み込みの **PingWAF Unified Auth** Provider を選択します。外部 IdP に
+サイトは OIDC 設定で **統一認証ポータルを使用** をオンにします（組み込み Provider は内部で紐付けられ、画面には実際の認証元が表示されます）。外部 IdP に
 登録するコールバックは `<portal-origin>/login/oidc/callback` の 1 つだけです。
 
 リスナーはループバックのみです。レート制限はループバックのピアからのみ `X-Real-IP`

@@ -29,9 +29,14 @@ import {
   generateCookieSecret,
   oidcProviderApi,
   oidcProviderKeys,
+  loadPreviousUnifiedProvider,
   resolveOidcBlockedReason,
+  resolveUnifiedAuthSource,
+  savePreviousUnifiedProvider,
+  toggleUnifiedAuthProvider,
   validateCookieSecret,
 } from '@/api/siteOidc'
+import { unifiedAuthApi, unifiedAuthKeys } from '@/api/unifiedAuth'
 import { useCanWrite } from '@/hooks'
 import {
   OIDC_ACCESS_MODES,
@@ -98,6 +103,11 @@ export function OidcPanel() {
   const providersQuery = useQuery({
     queryKey: oidcProviderKeys.all,
     queryFn: oidcProviderApi.list,
+    retry: false,
+  })
+  const unifiedAuthQuery = useQuery({
+    queryKey: unifiedAuthKeys.all,
+    queryFn: unifiedAuthApi.get,
     retry: false,
   })
 
@@ -190,6 +200,8 @@ export function OidcPanel() {
 
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: siteOidcKeys.all })
+    // unified_site_ids depends on which sites reference the built-in provider.
+    void queryClient.invalidateQueries({ queryKey: unifiedAuthKeys.all })
   }
 
   const save = useMutation({
@@ -294,6 +306,72 @@ export function OidcPanel() {
     blockedReason = t('pages.oidc.accessRulesRequired')
   }
 
+  const managedProvider = (providersQuery.data ?? []).find(
+    (provider) => provider.managed,
+  )
+  const builtinProviderId =
+    unifiedAuthQuery.data?.builtin_provider_id ?? managedProvider?.id ?? ''
+  const usesUnifiedAuth =
+    builtinProviderId !== '' && config?.provider_id === builtinProviderId
+  const showUnifiedAuthSwitch =
+    config !== null &&
+    config.auth_mode !== 'local' &&
+    builtinProviderId !== '' &&
+    (Boolean(unifiedAuthQuery.data?.enabled) || usesUnifiedAuth)
+  const selectableProviders = (providersQuery.data ?? []).filter(
+    (provider) =>
+      !provider.managed &&
+      (provider.enabled || provider.id === config?.provider_id),
+  )
+  const availableProviderIds = new Set(
+    selectableProviders.map((provider) => provider.id),
+  )
+  const unifiedAuth = unifiedAuthQuery.data
+  const unifiedAuthSource = resolveUnifiedAuthSource(
+    unifiedAuth,
+    providersQuery.data ?? [],
+  )
+  let unifiedAuthSourceLabel = t('pages.oidc.unifiedAuthSourceUnknown')
+  if (unifiedAuthSource.kind === 'portalDisabled') {
+    unifiedAuthSourceLabel = t('pages.oidc.unifiedAuthSourcePortalDisabled')
+  } else if (unifiedAuthSource.kind === 'providerDisabled') {
+    unifiedAuthSourceLabel = t('pages.oidc.unifiedAuthSourceProviderDisabled')
+  } else if (unifiedAuthSource.kind === 'local') {
+    unifiedAuthSourceLabel = t('pages.oidc.unifiedAuthSourceLocal')
+  } else if (
+    unifiedAuthSource.kind === 'oidc' ||
+    unifiedAuthSource.kind === 'both'
+  ) {
+    const providerName =
+      unifiedAuthSource.providerName ??
+      t('pages.oidc.unifiedAuthSourceProviderFallback')
+    if (unifiedAuthSource.kind === 'both') {
+      unifiedAuthSourceLabel = t('pages.oidc.unifiedAuthSourceBoth', {
+        provider: providerName,
+      })
+    } else {
+      unifiedAuthSourceLabel = t('pages.oidc.unifiedAuthSourceOidc', {
+        provider: providerName,
+      })
+    }
+  }
+  const unifiedAuthSourceBlocked =
+    unifiedAuthSource.kind === 'portalDisabled' ||
+    unifiedAuthSource.kind === 'providerDisabled'
+  const toggleUnifiedAuth = (checked: boolean) => {
+    const next = toggleUnifiedAuthProvider(
+      {
+        providerId: config?.provider_id ?? null,
+        previousProviderId: loadPreviousUnifiedProvider(siteId),
+      },
+      checked,
+      builtinProviderId,
+      availableProviderIds,
+    )
+    savePreviousUnifiedProvider(siteId, next.previousProviderId)
+    patch({ provider_id: next.providerId })
+  }
+
   return (
     <div>
       <div className="mb-4 flex items-center justify-end gap-2">
@@ -394,33 +472,65 @@ export function OidcPanel() {
                     A `local` site has no provider, so the picker is hidden
                     rather than shown as a required field it is not. */}
                 {config.auth_mode !== 'local' && (
-                <Select
-                  label={t('pages.oidc.provider')}
-                  hint={t('pages.oidc.providerPickerHint')}
-                  value={config.provider_id ?? ''}
-                  disabled={!canWrite}
-                  onChange={(event) =>
-                    patch({
-                      provider_id:
-                        event.target.value === '' ? null : event.target.value,
-                    })
-                  }
-                  options={[
-                    { value: '', label: t('pages.oidc.providerNone') },
-                    ...(providersQuery.data ?? [])
-                      .filter(
-                        (provider) =>
-                          provider.enabled ||
-                          provider.id === config.provider_id,
-                      )
-                      .map((provider) => ({
-                        value: provider.id,
-                        label: provider.enabled
-                          ? provider.name
-                          : `${provider.name} (${t('common.disabled')})`,
-                      })),
-                  ]}
-                />
+                  <>
+                    {showUnifiedAuthSwitch && (
+                      <>
+                        <Switch
+                          checked={usesUnifiedAuth}
+                          disabled={!canWrite}
+                          onCheckedChange={toggleUnifiedAuth}
+                          label={t('pages.oidc.useUnifiedAuth')}
+                          description={t('pages.oidc.useUnifiedAuthHint')}
+                        />
+                        {usesUnifiedAuth && (
+                          <div className="flex flex-col gap-1 rounded-md border border-line bg-recessed px-3 py-2">
+                            {unifiedAuthSourceBlocked ? (
+                              <span className="text-sm font-medium text-fg-danger">
+                                {unifiedAuthSourceLabel}
+                              </span>
+                            ) : (
+                              <>
+                                <span className="text-xs text-fg-subtle">
+                                  {t('pages.oidc.unifiedAuthSource')}
+                                </span>
+                                <span className="text-sm text-fg-strong">
+                                  {unifiedAuthSourceLabel}
+                                </span>
+                              </>
+                            )}
+                          </div>
+                        )}
+                      </>
+                    )}
+                    {!usesUnifiedAuth && (
+                      <Select
+                        label={t('pages.oidc.provider')}
+                        hint={t('pages.oidc.providerPickerHint')}
+                        value={config.provider_id ?? ''}
+                        disabled={!canWrite}
+                        onChange={(event) =>
+                          patch({
+                            provider_id:
+                              event.target.value === ''
+                                ? null
+                                : event.target.value,
+                          })
+                        }
+                        options={[
+                          {
+                            value: '',
+                            label: t('pages.oidc.providerNone'),
+                          },
+                          ...selectableProviders.map((provider) => ({
+                            value: provider.id,
+                            label: provider.enabled
+                              ? provider.name
+                              : `${provider.name} (${t('common.disabled')})`,
+                          })),
+                        ]}
+                      />
+                    )}
+                  </>
                 )}
                 {canWrite && (
                   <Link

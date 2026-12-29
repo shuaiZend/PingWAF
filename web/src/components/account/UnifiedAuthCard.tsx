@@ -69,6 +69,7 @@ export function UnifiedAuthCard({ canWrite }: { canWrite: boolean }) {
   const externalProviders = (providersQuery.data ?? []).filter(
     (provider) =>
       provider.enabled &&
+      !provider.managed &&
       provider.id !== settings?.builtin_provider_id,
   )
 

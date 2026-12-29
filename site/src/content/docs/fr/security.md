@@ -81,8 +81,9 @@ une seule URL de retour à enregistrer auprès du fournisseur. Activez-le dans
 publique du portail (HTTPS hors localhost), choisissez Password, OIDC ou both,
 et faites pointer l'upstream d'un site PingWAF normal vers le listener du
 portail en loopback (`127.0.0.1:9081` par défaut ; `PINGWAF_UNIFIED_AUTH_ADDR`
-le remplace). Les sites applicatifs sélectionnent ensuite le fournisseur
-intégré **PingWAF Unified Auth**. Le fournisseur OIDC externe n'a besoin que de
+le remplace). Les sites applicatifs activent ensuite **Utiliser le portail d’authentification
+unifié** dans leur configuration OIDC ; le fournisseur géré est associé
+automatiquement. Le fournisseur OIDC externe n'a besoin que de
 `<portal-origin>/login/oidc/callback`.
 
 Le listener n'écoute qu'en loopback. Son limiteur de débit ne croit

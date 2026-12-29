@@ -28,11 +28,15 @@ import {
 import {
   defaultSiteOidc,
   generateCookieSecret,
+  loadPreviousUnifiedProvider,
   oidcProviderApi,
   oidcProviderKeys,
   resolveOidcBlockedReason,
+  resolveUnifiedAuthSource,
+  savePreviousUnifiedProvider,
   siteOidcApi,
   siteOidcKeys,
+  toggleUnifiedAuthProvider,
   validateCookieSecret,
 } from '@/api/siteOidc'
 
@@ -305,6 +309,149 @@ describe('OIDC cookie secret validation and save guard', () => {
   })
 })
 
+describe('site OIDC unified auth provider switch', () => {
+  const builtin = 'builtin-provider'
+
+  it('remembers the external provider and restores it when switched off', () => {
+    const enabled = toggleUnifiedAuthProvider(
+      { providerId: 'keycloak', previousProviderId: null },
+      true,
+      builtin,
+      ['keycloak'],
+    )
+    expect(enabled).toEqual({
+      providerId: builtin,
+      previousProviderId: 'keycloak',
+    })
+    expect(
+      toggleUnifiedAuthProvider(enabled, false, builtin, ['keycloak']),
+    ).toEqual({
+      providerId: 'keycloak',
+      previousProviderId: null,
+    })
+  })
+
+  it('restores empty when the previous provider no longer exists', () => {
+    const enabled = {
+      providerId: builtin,
+      previousProviderId: 'keycloak',
+    }
+    expect(toggleUnifiedAuthProvider(enabled, false, builtin, [])).toEqual({
+      providerId: null,
+      previousProviderId: null,
+    })
+    expect(
+      toggleUnifiedAuthProvider(enabled, false, builtin, ['other-provider']),
+    ).toEqual({
+      providerId: null,
+      previousProviderId: null,
+    })
+  })
+
+  it('restores empty when there was no provider before switching on', () => {
+    const enabled = toggleUnifiedAuthProvider(
+      { providerId: null, previousProviderId: null },
+      true,
+      builtin,
+      [],
+    )
+    expect(enabled).toEqual({
+      providerId: builtin,
+      previousProviderId: null,
+    })
+    expect(toggleUnifiedAuthProvider(enabled, false, builtin, [])).toEqual({
+      providerId: null,
+      previousProviderId: null,
+    })
+  })
+
+  it('keeps the remembered provider while unified auth stays enabled', () => {
+    const state = { providerId: builtin, previousProviderId: 'keycloak' }
+    expect(toggleUnifiedAuthProvider(state, true, builtin, ['keycloak'])).toEqual(
+      state,
+    )
+  })
+
+  it('does not inherit a stale previous provider when current is empty', () => {
+    expect(
+      toggleUnifiedAuthProvider(
+        { providerId: null, previousProviderId: 'keycloak' },
+        true,
+        builtin,
+        ['keycloak'],
+      ),
+    ).toEqual({ providerId: builtin, previousProviderId: null })
+  })
+
+  it('persists the previous provider per site across reloads', () => {
+    const values = new Map<string, string>()
+    const fake = {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        values.set(key, value)
+      },
+      removeItem: (key: string) => {
+        values.delete(key)
+      },
+    }
+    vi.stubGlobal('localStorage', fake)
+    try {
+      savePreviousUnifiedProvider('site-1', 'keycloak')
+      expect(loadPreviousUnifiedProvider('site-1')).toBe('keycloak')
+      expect(loadPreviousUnifiedProvider('site-2')).toBeNull()
+      savePreviousUnifiedProvider('site-1', null)
+      expect(loadPreviousUnifiedProvider('site-1')).toBeNull()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+})
+
+describe('site OIDC unified auth source resolution', () => {
+  const keycloak = {
+    id: 'keycloak',
+    name: 'Keycloak',
+    enabled: true,
+  }
+  const settings = {
+    enabled: true,
+    auth_mode: 'oidc' as const,
+    provider_id: 'keycloak',
+  }
+
+  it('reports a disabled portal even when an external provider is configured', () => {
+    expect(
+      resolveUnifiedAuthSource({ ...settings, enabled: false }, [keycloak]),
+    ).toEqual({ kind: 'portalDisabled' })
+  })
+
+  it('reports a disabled external provider', () => {
+    expect(
+      resolveUnifiedAuthSource(settings, [{ ...keycloak, enabled: false }]),
+    ).toEqual({ kind: 'providerDisabled' })
+  })
+
+  it('reports the configured source in the normal cases', () => {
+    expect(
+      resolveUnifiedAuthSource({ ...settings, auth_mode: 'local' }, []),
+    ).toEqual({ kind: 'local' })
+    expect(resolveUnifiedAuthSource(settings, [keycloak])).toEqual({
+      kind: 'oidc',
+      providerName: 'Keycloak',
+    })
+    expect(
+      resolveUnifiedAuthSource({ ...settings, auth_mode: 'both' }, [keycloak]),
+    ).toEqual({ kind: 'both', providerName: 'Keycloak' })
+  })
+
+  it('keeps a fallback when the configured provider is missing', () => {
+    expect(resolveUnifiedAuthSource(settings, [])).toEqual({
+      kind: 'oidc',
+      providerName: null,
+    })
+  })
+})
+
 /** 面板交互契约：保存调用、镜像守卫、未保存提醒、访问规则清理。 */
 describe('OidcPanel contract', () => {
   const src = read('src/pages/sites/OidcPanel.tsx')
@@ -321,6 +468,28 @@ describe('OidcPanel contract', () => {
     // The picker offers no credentials: those are not the site's to set.
     expect(src).not.toContain('pages.oidc.issuer')
     expect(src).not.toContain('pages.oidc.clientSecret')
+  })
+
+  it('offers the unified portal switch and hides managed providers from pickers', () => {
+    expect(src).toContain('pages.oidc.useUnifiedAuth')
+    expect(src).toContain('pages.oidc.unifiedAuthSource')
+    expect(src).toContain('toggleUnifiedAuthProvider')
+    expect(src).toContain('resolveUnifiedAuthSource')
+    expect(src).toContain('loadPreviousUnifiedProvider')
+    expect(src).toContain('savePreviousUnifiedProvider')
+    expect(src).toContain('availableProviderIds')
+    expect(src).toContain('unifiedAuthSourcePortalDisabled')
+    expect(src).toContain('unifiedAuthSourceProviderDisabled')
+    expect(src).toContain('unifiedAuthKeys.all')
+    expect(src).toContain('!provider.managed')
+    expect(read('src/components/account/OidcProvidersCard.tsx')).toContain('!provider.managed')
+    expect(read('src/components/account/UnifiedAuthCard.tsx')).toContain('!provider.managed')
+  })
+
+  it('defaults the visitor create form from unified_site_ids', () => {
+    const visitors = read('src/components/account/VisitorsCard.tsx')
+    expect(visitors).toContain('unifiedAuthQuery.data?.unified_site_ids')
+    expect(visitors).toContain('newVisitorForm(unifiedSiteIds)')
   })
 
   it('guards with blockedReason and registers its dirty state', () => {
