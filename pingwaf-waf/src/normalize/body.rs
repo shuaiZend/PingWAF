@@ -69,7 +69,7 @@ fn decompression_cap(input_len: usize) -> usize {
 pub enum BodyInspection {
     /// Every byte was handed to the engine.
     Inspected,
-    /// Only a prefix was inspected; `reason` names the budget that ran out.
+    /// Only a prefix was inspected; `reason` names why the scan was partial.
     Prefix {
         checked: usize,
         reason: PrefixReason,
@@ -86,6 +86,9 @@ pub enum PrefixReason {
     /// The decompressed body exceeded [`MAX_EXPANSION_RATIO`] times the wire
     /// size. The prefix is still scanned; the rest is an amplification bomb.
     ExpansionRatio,
+    /// The content decoder errored after yielding part of the body. The
+    /// decoded prefix is still scanned; the untransformed tail was not.
+    DecodeIncomplete,
 }
 
 impl BodyInspection {
@@ -137,38 +140,55 @@ pub fn decode_body<'a>(
             },
         });
     }
-    if let Some(decoded) = decompress(headers, body) {
-        let cap = decompression_cap(body.len());
-        // Charset applies to the decoded octets, not the wire bytes, so the
-        // `Content-Encoding` layer is undone first (RFC 9110).
-        let decoded =
-            transcode_to_utf8(content_type, &decoded).unwrap_or(decoded);
-        // Judge the cap on the bytes actually handed to the detectors: a
-        // UTF-16-to-UTF-8 transcode can grow the buffer past the decoder cap.
-        let decoded_len = decoded.len();
-        let truncated = decoded_len >= cap;
-        // `String::from_utf8` consumes the Vec without copying when the bytes
-        // are valid UTF-8, which is the normal JSON/form case.
-        let text = match String::from_utf8(decoded) {
-            Ok(text) => text,
-            Err(err) => bytes_to_scannable(err.as_bytes()),
-        };
-        let inspection = if truncated {
-            BodyInspection::Prefix {
-                checked: decoded_len,
-                reason: if cap < MAX_DECOMPRESSED_BODY {
-                    PrefixReason::ExpansionRatio
-                } else {
-                    PrefixReason::DecompressedCap
-                },
-            }
-        } else {
-            BodyInspection::Inspected
-        };
-        return Some(DecodedBody {
-            text: Cow::Owned(text),
-            inspection,
-        });
+    match decompress(headers, body) {
+        DecompressResult::Decoded { bytes, complete } => {
+            let cap = decompression_cap(body.len());
+            // Capture a decoder-cap hit before a UTF-16 -> UTF-8 transcode
+            // can shrink the buffer: a size below the cap after transcoding
+            // does not mean the decoder saw the whole wire body.
+            let hit_cap = bytes.len() >= cap;
+            // Charset applies to the decoded octets, not the wire bytes, so the
+            // `Content-Encoding` layer is undone first (RFC 9110).
+            let decoded =
+                transcode_to_utf8(content_type, &bytes).unwrap_or(bytes);
+            // Judge the cap on the bytes actually handed to the detectors: a
+            // UTF-16-to-UTF-8 transcode can grow the buffer past the decoder cap.
+            let decoded_len = decoded.len();
+            let truncated = hit_cap || decoded_len >= cap || !complete;
+            // `String::from_utf8` consumes the Vec without copying when the bytes
+            // are valid UTF-8, which is the normal JSON/form case.
+            let text = match String::from_utf8(decoded) {
+                Ok(text) => text,
+                Err(err) => bytes_to_scannable(err.as_bytes()),
+            };
+            let inspection = if truncated {
+                BodyInspection::Prefix {
+                    checked: decoded_len,
+                    reason: if hit_cap || decoded_len >= cap {
+                        if cap < MAX_DECOMPRESSED_BODY {
+                            PrefixReason::ExpansionRatio
+                        } else {
+                            PrefixReason::DecompressedCap
+                        }
+                    } else {
+                        PrefixReason::DecodeIncomplete
+                    },
+                }
+            } else {
+                BodyInspection::Inspected
+            };
+            return Some(DecodedBody {
+                text: Cow::Owned(text),
+                inspection,
+            });
+        },
+        DecompressResult::Uninspected(reason) => {
+            return Some(DecodedBody {
+                text: text_from_bytes(body),
+                inspection: BodyInspection::Uninspected { reason },
+            });
+        },
+        DecompressResult::None => {},
     }
     if let Some(transcoded) = transcode_to_utf8(content_type, body) {
         let text = match String::from_utf8(transcoded) {
@@ -197,8 +217,8 @@ fn text_from_bytes<'a>(body: &'a [u8]) -> Cow<'a, str> {
 }
 
 /// The first `Content-Encoding` layer this build cannot undo, if any.
-fn unsupported_encoding(headers: &[(String, String)]) -> Option<&str> {
-    let raw = header_value(headers, "content-encoding")?;
+fn unsupported_encoding(headers: &[(String, String)]) -> Option<String> {
+    let raw = content_encoding_value(headers)?;
     raw.split(',')
         .map(str::trim)
         .filter(|token| !token.is_empty())
@@ -208,6 +228,24 @@ fn unsupported_encoding(headers: &[(String, String)]) -> Option<&str> {
                 "identity" | "gzip" | "x-gzip" | "deflate"
             )
         })
+        .map(str::to_string)
+}
+
+/// Every `Content-Encoding` field value in order, joined like the RFC's
+/// comma-list equivalent. Multiple field lines are legal and upstream servers
+/// combine them; reading only the first would let a second line hide a layer.
+fn content_encoding_value(headers: &[(String, String)]) -> Option<String> {
+    let values: Vec<&str> = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, value)| value.trim())
+        .filter(|value| !value.is_empty())
+        .collect();
+    if values.is_empty() {
+        None
+    } else {
+        Some(values.join(","))
+    }
 }
 
 /// First value of `name` in `headers`, case-insensitively.
@@ -285,13 +323,27 @@ fn transcode_to_utf8(
     Some(String::from_utf16_lossy(&units).into_bytes())
 }
 
+/// Outcome of undoing the request's `Content-Encoding` layers.
+#[derive(Debug, PartialEq, Eq)]
+enum DecompressResult {
+    /// No `Content-Encoding`, or only `identity`: the wire bytes are the body
+    /// and are safe to scan as-is.
+    None,
+    /// Decoded successfully. `complete = false` means the decoder stopped on
+    /// an error after yielding only a prefix.
+    Decoded { bytes: Vec<u8>, complete: bool },
+    /// A declared encoding could not be decoded at all; the body was NOT
+    /// inspected and must not be reported as if it were.
+    Uninspected(String),
+}
+
 /// The encodings whose place in a request body we can undo.
 ///
 /// `identity` needs no work and is dropped from the list rather than
 /// rejected: a client that sends `Content-Encoding: identity` is asking for
 /// exactly the bytes it sent. `br` / `zstd` request bodies are not something
 /// browsers produce, and a decoder for them is not pulled in for that.
-fn decode_one(encoding: &str, bytes: &[u8]) -> Option<Vec<u8>> {
+fn decode_one(encoding: &str, bytes: &[u8]) -> Option<(Vec<u8>, bool)> {
     match encoding {
         "gzip" | "x-gzip" => read_bounded(GzDecoder::new(bytes), bytes.len()),
         // `deflate` means zlib-wrapped per RFC 9110, but a long tail of
@@ -310,11 +362,15 @@ fn decode_one(encoding: &str, bytes: &[u8]) -> Option<Vec<u8>> {
 /// preallocating the full scan ceiling for every request would raise the
 /// concurrent RSS more than it saves in reallocation.
 ///
-/// `None` when the stream produced no output and failed. A truncated stream
-/// that already yielded bytes is returned as a prefix: the upstream staging
-/// cap can cut a gzip body mid-stream, and discarding the decoded prefix
-/// would send the compressed bytes to the detectors instead of the payload.
-fn read_bounded<R: Read>(reader: R, input_len: usize) -> Option<Vec<u8>> {
+/// `None` when the stream produced no output and failed. A stream that errored
+/// after yielding bytes is returned with `false` in the second slot. A `true`
+/// second element means `read_to_end` returned `Ok`, which also happens when
+/// the `take(cap)` limit is reached: the caller must still treat a length at
+/// the cap as a prefix (see `hit_cap` in `decode_body`).
+fn read_bounded<R: Read>(
+    reader: R,
+    input_len: usize,
+) -> Option<(Vec<u8>, bool)> {
     let cap = decompression_cap(input_len);
     let initial = input_len
         .saturating_mul(4)
@@ -322,13 +378,15 @@ fn read_bounded<R: Read>(reader: R, input_len: usize) -> Option<Vec<u8>> {
         .min(cap);
     let mut out = Vec::with_capacity(initial);
     match reader.take(cap as u64).read_to_end(&mut out) {
-        Ok(_) => Some(out),
-        Err(_) if !out.is_empty() => Some(out),
+        Ok(_) => Some((out, true)),
+        Err(_) if !out.is_empty() => Some((out, false)),
         Err(_) => None,
     }
 }
 
-/// Returns the decompressed body, or `None` when there is nothing to undo.
+/// Returns the outcome of undoing the request body's `Content-Encoding`
+/// layers. `DecompressResult::None` is the "nothing to undo" case (no header,
+/// or only identity tokens).
 ///
 /// Encodings are applied in the order they were applied on the wire, so they
 /// are undone in reverse: `Content-Encoding: gzip, deflate` on the wire means
@@ -337,11 +395,10 @@ fn read_bounded<R: Read>(reader: R, input_len: usize) -> Option<Vec<u8>> {
 /// rather than guessing at the layer order — the caller then scans the
 /// encoded bytes, which keeps a body we cannot read from silently becoming a
 /// body nobody looks at.
-fn decompress(headers: &[(String, String)], body: &[u8]) -> Option<Vec<u8>> {
-    let raw = headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
-        .map(|(_, value)| value.as_str())?;
+fn decompress(headers: &[(String, String)], body: &[u8]) -> DecompressResult {
+    let Some(raw) = content_encoding_value(headers) else {
+        return DecompressResult::None;
+    };
 
     let layers: Vec<&str> = raw
         .split(',')
@@ -350,23 +407,53 @@ fn decompress(headers: &[(String, String)], body: &[u8]) -> Option<Vec<u8>> {
         .collect();
     // A legitimate request uses at most one or two encodings. More layers
     // turn a tiny wire body into repeated megabyte decodes; reject rather
-    // than expanding.
-    if layers.len() > 4 {
-        return None;
+    // than expanding. `identity` is a no-op token and must not push a
+    // harmless request over the limit. "Reject" is not "nothing to undo":
+    // scanning the compressed bytes as if they were ordinary text is a
+    // false clean bill.
+    let effective_layers = layers
+        .iter()
+        .filter(|token| !token.eq_ignore_ascii_case("identity"))
+        .count();
+    if effective_layers > 4 {
+        return DecompressResult::Uninspected(
+            "too-many-content-encoding-layers".to_string(),
+        );
     }
     let mut layers = layers;
     // Applied last on the wire, undone first.
     layers.reverse();
 
-    let mut current: Option<Vec<u8>> = None;
+    let mut current: Option<(Vec<u8>, bool)> = None;
     for layer in layers {
         if layer.eq_ignore_ascii_case("identity") {
             continue;
         }
-        let input = current.as_deref().unwrap_or(body);
-        current = Some(decode_one(&layer.to_ascii_lowercase(), input)?);
+        let input = current
+            .as_ref()
+            .map(|(bytes, _)| bytes.as_slice())
+            .unwrap_or(body);
+        let Some((decoded, complete)) =
+            decode_one(&layer.to_ascii_lowercase(), input)
+        else {
+            return DecompressResult::Uninspected(format!(
+                "content-encoding-decode-failed:{layer}"
+            ));
+        };
+        let complete = current.as_ref().is_none_or(|(_, ok)| *ok) && complete;
+        current = Some((decoded, complete));
     }
-    current
+    match current {
+        Some((bytes, true)) => DecompressResult::Decoded {
+            bytes,
+            complete: true,
+        },
+        Some((bytes, false)) => DecompressResult::Decoded {
+            bytes,
+            complete: false,
+        },
+        None => DecompressResult::None,
+    }
 }
 
 #[cfg(test)]
@@ -386,6 +473,14 @@ mod tests {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
         encoder.write_all(bytes).expect("gzip write");
         encoder.finish().expect("gzip finish")
+    }
+
+    fn gzip_layers(bytes: &[u8], layers: usize) -> Vec<u8> {
+        let mut out = bytes.to_vec();
+        for _ in 0..layers {
+            out = gzip(&out);
+        }
+        out
     }
 
     #[test]
@@ -462,6 +557,7 @@ mod tests {
         let decoded = decode_body(&header("content-encoding", "gzip"), &body)
             .expect("body is present");
         assert_eq!(decoded.text.as_ref(), "q=1' OR 1=1--");
+        assert_eq!(decoded.inspection, BodyInspection::Inspected);
     }
 
     #[test]
@@ -478,6 +574,7 @@ mod tests {
             decode_body(&header("content-encoding", "identity"), b"raw")
                 .expect("body is present");
         assert_eq!(decoded.text.as_ref(), "raw");
+        assert_eq!(decoded.inspection, BodyInspection::Inspected);
     }
 
     #[test]
@@ -500,6 +597,10 @@ mod tests {
             decode_body(&header("content-encoding", "gzip"), b"\x1f\x8b\x00")
                 .expect("body is present");
         assert!(!decoded.text.is_empty());
+        assert!(matches!(
+            decoded.inspection,
+            BodyInspection::Uninspected { .. }
+        ));
     }
 
     #[test]
@@ -512,6 +613,13 @@ mod tests {
             decode_body(&header("content-encoding", "gzip"), truncated)
                 .expect("body is present");
         assert_eq!(decoded.text.as_ref(), "payload=1' OR 1=1--");
+        assert!(matches!(
+            decoded.inspection,
+            BodyInspection::Prefix {
+                reason: PrefixReason::DecodeIncomplete,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -520,9 +628,10 @@ mod tests {
         // 1 KiB input cannot expand past 100 KiB even from an infinite
         // reader.
         assert_eq!(decompression_cap(1024), 100 * 1024);
-        let out = read_bounded(std::io::repeat(b'A'), 1024)
+        let (out, complete) = read_bounded(std::io::repeat(b'A'), 1024)
             .expect("an infinite reader still yields bytes");
         assert_eq!(out.len(), 100 * 1024);
+        assert!(complete);
 
         // A tiny input is floored, not ratio-limited: the ratio says nothing
         // about intent below the default staging size.
@@ -535,6 +644,32 @@ mod tests {
             .expect("body is present");
         assert_eq!(decoded.text.len(), decompression_cap(bomb.len()));
         assert!(decoded.text.len() <= MAX_DECOMPRESSED_BODY);
+        assert!(matches!(decoded.inspection, BodyInspection::Prefix { .. }));
+    }
+
+    #[test]
+    fn utf16_transcode_cannot_hide_a_cap_hit() {
+        let payload_len = 600_000;
+        let payload = "A".repeat(payload_len);
+        let mut utf16 = Vec::with_capacity(payload.len() * 2);
+        for unit in payload.encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        let body = gzip(&utf16);
+        let headers = vec![
+            ("content-encoding".to_string(), "gzip".to_string()),
+            (
+                "content-type".to_string(),
+                "text/plain; charset=utf-16le".to_string(),
+            ),
+        ];
+        let decoded = decode_body(&headers, &body).expect("body is present");
+        assert!(
+            decoded.text.len() < payload_len,
+            "prefix was truncated: text={} body={}",
+            decoded.text.len(),
+            body.len()
+        );
         assert!(matches!(decoded.inspection, BodyInspection::Prefix { .. }));
     }
 
@@ -552,6 +687,70 @@ mod tests {
             decode_body(&header("content-encoding", "gzip, deflate"), &outer)
                 .expect("body is present");
         assert_eq!(decoded.text.as_ref(), "SELECT 1");
+    }
+
+    #[test]
+    fn too_many_encoding_layers_are_marked_uninspected() {
+        let body = gzip_layers(b"q=1' OR 1=1--", 5);
+        let decoded = decode_body(
+            &header("content-encoding", "gzip, gzip, gzip, gzip, gzip"),
+            &body,
+        )
+        .expect("body is present");
+        assert!(!decoded.text.contains("OR 1=1"));
+        assert_eq!(
+            decoded.inspection,
+            BodyInspection::Uninspected {
+                reason: "too-many-content-encoding-layers".to_string()
+            }
+        );
+        assert!(decoded
+            .inspection
+            .detail()
+            .expect("uninspected")
+            .contains("body=uninspected"));
+    }
+
+    #[test]
+    fn four_encoding_layers_still_decompress() {
+        let body = gzip_layers(b"q=1' OR 1=1--", 4);
+        let decoded = decode_body(
+            &header("content-encoding", "gzip, gzip, gzip, gzip"),
+            &body,
+        )
+        .expect("body is present");
+        assert_eq!(decoded.text.as_ref(), "q=1' OR 1=1--");
+        assert_eq!(decoded.inspection, BodyInspection::Inspected);
+    }
+
+    #[test]
+    fn identity_layers_do_not_count_toward_the_content_encoding_cap() {
+        let body = gzip(b"q=1' OR 1=1--");
+        let decoded = decode_body(
+            &header(
+                "content-encoding",
+                "identity, identity, identity, identity, gzip",
+            ),
+            &body,
+        )
+        .expect("body is present");
+        assert_eq!(decoded.text.as_ref(), "q=1' OR 1=1--");
+        assert_eq!(decoded.inspection, BodyInspection::Inspected);
+    }
+
+    #[test]
+    fn multiple_content_encoding_headers_are_combined() {
+        let body = gzip(b"q=1' OR 1=1--");
+        let headers = vec![
+            (
+                "content-encoding".to_string(),
+                "identity, identity".to_string(),
+            ),
+            ("content-encoding".to_string(), "identity, gzip".to_string()),
+        ];
+        let decoded = decode_body(&headers, &body).expect("body is present");
+        assert_eq!(decoded.text.as_ref(), "q=1' OR 1=1--");
+        assert_eq!(decoded.inspection, BodyInspection::Inspected);
     }
 
     #[test]

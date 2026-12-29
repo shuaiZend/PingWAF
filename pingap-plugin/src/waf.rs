@@ -4363,6 +4363,10 @@ impl WafPlugin {
         } else if verdict.details.contains("request=deadline") {
             // The soft inspection deadline stopped deep detection early.
             Some("body_scan_deadline")
+        } else if verdict.details.contains("reason=DecodeIncomplete") {
+            // A decoder errored after yielding a prefix; the tail is
+            // unscanned, not an expansion-cap hit.
+            Some("body_scan_truncated")
         } else if verdict.details.contains("body=prefix") {
             Some("body_expanded_cap")
         } else {
@@ -7435,6 +7439,12 @@ ml_threshold = 0.75
                 "body=prefix(checked=1048576, reason=DecompressedCap)"
             )),
             Some("body_expanded_cap")
+        );
+        assert_eq!(
+            WafPlugin::body_inspection_event(&pass(
+                "body=prefix(checked=32768, reason=DecodeIncomplete)"
+            )),
+            Some("body_scan_truncated")
         );
         assert_eq!(
             WafPlugin::body_inspection_event(&pass(

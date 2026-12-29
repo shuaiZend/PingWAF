@@ -2087,10 +2087,50 @@ mod tests {
             .push(("Content-Encoding".into(), "br".into()));
         request.body = Some(bytes::Bytes::from(b"abc".to_vec()));
         let verdict = engine.inspect(&request);
-        assert_eq!(verdict.action, WafAction::Pass);
+        assert_eq!(
+            verdict.action,
+            WafAction::Pass,
+            "details: {}",
+            verdict.details
+        );
         assert!(
             verdict.details.contains("body=uninspected"),
             "a clean pass must still say the body was not inspected: {}",
+            verdict.details
+        );
+    }
+
+    #[test]
+    fn too_many_content_encoding_layers_are_visible_in_a_clean_verdict() {
+        use std::io::Write;
+        let mut body = b"abc".to_vec();
+        for _ in 0..5 {
+            let mut encoder = flate2::write::GzEncoder::new(
+                Vec::new(),
+                flate2::Compression::fast(),
+            );
+            encoder.write_all(&body).unwrap();
+            body = encoder.finish().unwrap();
+        }
+        let engine = engine();
+        let mut request = req("POST", "/api/login", "");
+        request.headers.push((
+            "Content-Encoding".into(),
+            "gzip, gzip, gzip, gzip, gzip".into(),
+        ));
+        request.body = Some(bytes::Bytes::from(body));
+        let verdict = engine.inspect(&request);
+        assert_eq!(
+            verdict.action,
+            WafAction::Pass,
+            "details: {}",
+            verdict.details
+        );
+        assert!(
+            verdict
+                .details
+                .contains("body=uninspected(too-many-content-encoding-layers)"),
+            "the clean verdict must say the body was not inspected: {}",
             verdict.details
         );
     }

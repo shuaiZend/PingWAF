@@ -10,6 +10,19 @@ verbatim for reference and attribution, and is not maintained here.
 
 ## [Unreleased]
 
+### Security
+
+- **Bodies with an over-long or failed `Content-Encoding` chain are no longer
+  reported as inspected.** `decode_body` used to fall back to
+  `BodyInspection::Inspected` when `decompress()` returned `None` — for more
+  than four non-identity Content-Encoding layers, or a decoder failure — so the raw
+  compressed bytes were scanned as ordinary text and no
+  `body_encoded_uninspected` event was emitted. Those bodies now return
+  `BodyInspection::Uninspected`, restoring the event and the
+  `encoded_body_policy=reject` 415. A decoder that stops after a partial
+  output is reported as a prefix instead of inspected. Credit: Ugur Celik
+  (ucsurf).
+
 ## [PingWAF 0.33.41] — 2026-12-28
 
 ### Added
