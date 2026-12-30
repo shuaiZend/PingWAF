@@ -2101,7 +2101,7 @@ Groups can subscribe to an external list instead of (or in addition to) manually
 
 A background scheduler refreshes enabled subscriptions when their interval elapses; use **Sync now** to refresh immediately. A failed sync keeps the previous ranges and records the error, which is shown on the group's row as the last sync error.
 
-One group, **Cloudflare**, is seeded on first boot: the official Cloudflare IP ranges from `https://api.cloudflare.com/client/v4/ips`, refreshed daily. It starts disabled — enable it once you know how it fits your traffic.
+Three groups — **Google**, **Yandex** and **Cloudflare** — are seeded on first boot from compiled-in snapshots and refreshed daily by the built-in subscription scheduler. They start as global `allow` groups; change the action or disable them once you know how they fit your traffic. A built-in group can be recognised by its `builtin` subscription source and has no external source URL.
 
 Site IP rules can reference a group instead of enumerating ranges; see [IP Rules](#ip-rules) above.
 

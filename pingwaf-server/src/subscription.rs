@@ -700,6 +700,11 @@ mod tests {
             }
         }
         assert_eq!(BUILTIN_SNAPSHOTS.len(), 3);
+        let names: std::collections::HashSet<_> = BUILTIN_SNAPSHOTS
+            .iter()
+            .map(|snapshot| snapshot.name)
+            .collect();
+        assert_eq!(names.len(), BUILTIN_SNAPSHOTS.len());
     }
 
     #[test]

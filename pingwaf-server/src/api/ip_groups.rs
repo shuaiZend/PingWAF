@@ -1145,6 +1145,22 @@ pub async fn seed_builtin_groups(
         {
             continue;
         }
+        // Older releases seeded a Cloudflare URL subscription with the same
+        // name before built-in snapshots existed. Do not create a second group
+        // with an identical name: keep the existing row (operator edits and
+        // references stay intact) and skip the built-in snapshot for it.
+        if let Some(existing) = ip_groups::Entity::find()
+            .filter(ip_groups::Column::Name.eq(snapshot.name))
+            .one(db)
+            .await?
+        {
+            tracing::warn!(
+                group_id = %existing.id,
+                name = %snapshot.name,
+                "existing IP group already uses this built-in snapshot name; skipping seed"
+            );
+            continue;
+        }
         let now = chrono::Utc::now();
         ip_groups::ActiveModel {
             id: Set(snapshot.group_id),
@@ -1189,6 +1205,76 @@ pub async fn seed_builtin_groups(
 mod tests {
     use super::*;
     use crate::models::role;
+
+    /// A database upgraded from a release that seeded the old Cloudflare URL
+    /// group must not get a second same-named built-in snapshot; fresh seeds
+    /// stay idempotent and produce one group per built-in snapshot.
+    #[tokio::test]
+    #[ignore = "needs PINGWAF_TEST_DATABASE_URL pointing at a throwaway PostgreSQL"]
+    async fn seed_builtin_groups_skips_existing_same_name_group() {
+        use sea_orm::{ConnectOptions, Database};
+
+        let url = std::env::var("PINGWAF_TEST_DATABASE_URL").expect(
+            "set PINGWAF_TEST_DATABASE_URL to a throwaway PostgreSQL database",
+        );
+        let mut opts = ConnectOptions::new(url);
+        opts.max_connections(1)
+            .min_connections(1)
+            .sqlx_logging(false);
+        let db = Database::connect(opts).await.unwrap();
+        db.execute_unprepared(
+            "CREATE TEMP TABLE ip_groups (
+                id uuid PRIMARY KEY,
+                name text NOT NULL,
+                group_key text NOT NULL,
+                description text,
+                ip_ranges text[] NOT NULL DEFAULT '{}'::text[],
+                action text NOT NULL DEFAULT 'block',
+                is_global boolean NOT NULL DEFAULT true,
+                subscription_kind text,
+                subscription_enabled boolean NOT NULL DEFAULT true,
+                source_url text,
+                sync_interval_minutes integer,
+                last_synced_at timestamptz,
+                last_sync_error text,
+                enabled boolean NOT NULL DEFAULT true,
+                created_at timestamptz NOT NULL,
+                updated_at timestamptz NOT NULL
+            )",
+        )
+        .await
+        .unwrap();
+        let legacy_id = Uuid::new_v4();
+        db.execute_unprepared(&format!(
+            "INSERT INTO ip_groups (
+                id, name, group_key, description, ip_ranges, action,
+                is_global, subscription_kind, subscription_enabled,
+                source_url, sync_interval_minutes, enabled, created_at,
+                updated_at
+            ) VALUES (
+                '{legacy_id}', 'Cloudflare', 'cloudflare-{legacy_id}',
+                'Official Cloudflare IP ranges', '{{}}'::text[], 'block',
+                true, 'url', true,
+                'https://api.cloudflare.com/client/v4/ips', 1440, false,
+                now(), now()
+            )"
+        ))
+        .await
+        .unwrap();
+
+        seed_builtin_groups(&db).await.unwrap();
+        seed_builtin_groups(&db).await.unwrap();
+
+        let rows = ip_groups::Entity::find().all(&db).await.unwrap();
+        assert_eq!(rows.len(), 3, "Google, Yandex and the existing Cloudflare");
+        let cloudflare: Vec<_> =
+            rows.iter().filter(|row| row.name == "Cloudflare").collect();
+        assert_eq!(cloudflare.len(), 1);
+        assert_eq!(cloudflare[0].id, legacy_id);
+        assert_eq!(cloudflare[0].action, "block");
+        assert!(rows.iter().any(|row| row.name == "Google"));
+        assert!(rows.iter().any(|row| row.name == "Yandex"));
+    }
 
     /// Read-only roles must be refused on every mutating ip-groups endpoint.
     /// Each write handler starts with `require_write`, which renders as 403.

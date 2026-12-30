@@ -174,13 +174,6 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
 
     // ── 4. Seed default admin ────────────────────────────────────────────────
     seed_admin(&db, &config).await?;
-    // Best-effort like every seed: boot must not fail over the default group.
-    if let Err(err) = defaults::seed_ip_group_defaults(&db).await {
-        tracing::warn!(
-            error = %err,
-            "could not seed the built-in Cloudflare IP group"
-        );
-    }
 
     // ── 5. Parse addresses early (before config moves into Arc) ─────────────
     let http_addr: SocketAddr = config.http_addr.parse().map_err(|e| {
