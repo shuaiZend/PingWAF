@@ -638,6 +638,12 @@ the hand-entered `trusted_proxy_ranges` forms the effective trust scope. The
 console's Cloudflare subscription group covers the official CDN ranges for
 exactly this purpose.
 
+An all-address range (`0.0.0.0/0`, `::/0`, or the IPv4-mapped
+`::ffff:0.0.0.0/96`) is rejected with `400`: trusting every peer would let any
+client forge the forwarded client IP. The console shows the same error and
+requires at least one effective range before proxy trust can be saved as
+enabled. Legacy stored all-address ranges are ignored by the data plane.
+
 `origin_verify_cert` sets the site-level default for origin TLS certificate
 verification: omitting the key leaves the current value unchanged, `null`
 clears the site's preference, and `true`/`false` pins a site-wide default for
@@ -5744,7 +5750,7 @@ request.
 | `trust_proxy_headers` | bool | Use `trusted_header` for the access-log/WAF client IP when the TCP peer is in `trusted_proxy_ranges`. |
 | `trusted_header` | string | Header name the client IP is read from — any valid HTTP header name (trimmed, lower-cased, max 64 ASCII characters), not only the presets. Default `x-forwarded-for`. |
 | `trust_last_hop` | bool | Read the last header value (nearest proxy) instead of the first; only meaningful for `x-forwarded-for`, which is the only multi-valued header read here. |
-| `trusted_proxy_ranges` | string[] | Addresses/CIDRs allowed to supply the forwarded header; empty trusts no peer. |
+| `trusted_proxy_ranges` | string[] | Addresses/CIDRs allowed to supply the forwarded header; empty trusts no peer. Catch-all ranges (`0.0.0.0/0`, `::/0`, `::ffff:0.0.0.0/96`) are rejected with `400`; legacy stored catch-alls are ignored. |
 | `force` | bool | Apply a change the lockout guard below would refuse. |
 
 Validation failures return `400`: an unparsable allowlist entry, a retention

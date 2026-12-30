@@ -15,6 +15,7 @@ import { useCanWrite } from '@/hooks'
 import { useRegisterUnsaved } from '@/hooks/useUnsavedGuard'
 import type { IpGroupResponse, Site } from '@/api/types'
 import {
+  isUnboundedTrustedRange,
   isTrustedHeaderPreset,
   normalizeTrustedHeader,
   parseTrustedRanges,
@@ -22,6 +23,7 @@ import {
   TRUSTED_HEADER_CUSTOM_OPTION,
   TRUSTED_HEADER_OPTIONS,
   trustedHeaderIssue,
+  trustedRangesIssue,
 } from './types'
 
 const sameIds = (a: string[], b: string[]) =>
@@ -75,7 +77,9 @@ export function ProxyTrustCard({
 
   const savedGroupIds = site.trusted_proxy_group_ids ?? []
   const selectedGroups = ipGroups.filter((g) => groupIds.includes(g.id))
-  const parsedRanges = parseTrustedRanges(ranges)
+  const rangeIssue = trustedRangesIssue(ranges)
+  const parsedRanges =
+    rangeIssue === null ? parseTrustedRanges(ranges) : null
   const effectiveCount =
     parsedRanges === null
       ? null
@@ -86,6 +90,17 @@ export function ProxyTrustCard({
   // `trust_last_hop` only exists for the comma-separated X-Forwarded-For
   // chain; every other header is read as a single address.
   const lastHopApplies = normalizeTrustedHeader(header) === 'x-forwarded-for'
+  const unboundedGroup = selectedGroups.find((group) =>
+    group.ip_ranges.some(isUnboundedTrustedRange),
+  )
+  let rangesError: string | undefined
+  if (rangeIssue === 'invalid') {
+    rangesError = t('pages.basic.proxyTrust.rangesInvalid')
+  } else if (rangeIssue === 'unbounded' || unboundedGroup) {
+    rangesError = t('pages.basic.proxyTrust.rangesUnbounded')
+  } else if (enabled && parsedRanges !== null && effectiveCount === 0) {
+    rangesError = t('pages.basic.proxyTrust.rangesRequired')
+  }
 
   const dirty =
     enabled !== site.trust_proxy_headers ||
@@ -198,6 +213,7 @@ export function ProxyTrustCard({
             <Textarea
               label={t('pages.basic.proxyTrust.ranges')}
               hint={t('pages.basic.proxyTrust.rangesHint')}
+              error={rangesError}
               value={ranges}
               rows={4}
               mono
@@ -205,7 +221,7 @@ export function ProxyTrustCard({
               placeholder={'173.245.48.0/20\n2400:cb00::/32'}
               onChange={(e) => setRanges(e.target.value)}
             />
-            {effectiveCount !== null && (
+            {effectiveCount !== null && !rangesError && (
               <p className="text-xs leading-relaxed text-fg-subtle">
                 {effectiveCount > 0
                   ? t('pages.basic.proxyTrust.effectiveRanges', {
@@ -231,8 +247,8 @@ export function ProxyTrustCard({
               loading={save.isPending}
               disabled={!dirty}
               onClick={() => {
-                if (parsedRanges === null) {
-                  setError(t('pages.basic.proxyTrust.rangesInvalid'))
+                if (parsedRanges === null || rangesError) {
+                  setError(rangesError ?? t('pages.basic.proxyTrust.rangesInvalid'))
                   return
                 }
                 // Mirror the server's name validation here so a typo is

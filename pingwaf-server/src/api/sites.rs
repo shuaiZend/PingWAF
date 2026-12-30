@@ -2792,6 +2792,12 @@ async fn update(
         for range in ranges {
             match parse_proxy_range(range) {
                 Some(parsed) => {
+                    if proxy_range_covers_all_addresses(&parsed) {
+                        return Err(ApiError::BadRequest(format!(
+                            "'{range}' covers every address and cannot be a trusted proxy range; \
+                             list only the reverse proxy IPs or CIDRs that connect to PingWAF"
+                        )));
+                    }
                     if !normalized.contains(&parsed) {
                         normalized.push(parsed);
                     }
@@ -2808,13 +2814,22 @@ async fn update(
     if let Some(group_ids) = &payload.trusted_proxy_group_ids {
         let mut normalized: Vec<Uuid> = Vec::with_capacity(group_ids.len());
         for group_id in group_ids {
-            let exists = ip_groups::Entity::find_by_id(*group_id)
+            let Some(group) = ip_groups::Entity::find_by_id(*group_id)
                 .one(&state.db)
                 .await?
-                .is_some();
-            if !exists {
+            else {
                 return Err(ApiError::BadRequest(format!(
                     "IP group {group_id} does not exist"
+                )));
+            };
+            if group
+                .ip_ranges
+                .iter()
+                .any(|range| proxy_range_covers_all_addresses(range))
+            {
+                return Err(ApiError::BadRequest(format!(
+                    "IP group '{}' contains an all-address range and cannot be used as trusted proxies",
+                    group.name
                 )));
             }
             if !normalized.contains(group_id) {
@@ -4564,6 +4579,29 @@ pub fn parse_proxy_range(raw: &str) -> Option<String> {
     }
 }
 
+/// Whether a trusted-proxy range covers every address of its family:
+/// `0.0.0.0/0`, `::/0` (any address with prefix length 0), or the IPv4-mapped
+/// `::ffff:0.0.0.0/96`, which `ProxyTrust` canonicalises to `0.0.0.0/0`.
+///
+/// Trusting such a range makes every direct client a trusted proxy, so
+/// anyone could forge `X-Forwarded-For`/`X-Real-IP` and bypass IP rules, CC
+/// limits and log accuracy. Reject it at write time; the data plane also
+/// ignores it as a backstop for rows stored before this check.
+pub(crate) fn proxy_range_covers_all_addresses(raw: &str) -> bool {
+    let Ok(net) = raw.trim().parse::<ipnet::IpNet>() else {
+        return false;
+    };
+    let net = net.trunc();
+    match net {
+        ipnet::IpNet::V4(net) => net.prefix_len() == 0,
+        ipnet::IpNet::V6(net) => {
+            net.prefix_len() == 0
+                || (net.prefix_len() == 96
+                    && net.network().to_ipv4_mapped().is_some())
+        },
+    }
+}
+
 /// Updates `sites.updated_at` so agents see a fresh configuration fingerprint.
 pub async fn touch_site(
     state: &AppState,
@@ -4803,6 +4841,31 @@ mod tests {
         assert!(parse_proxy_range("not-an-ip").is_none());
         assert!(parse_proxy_range("10.0.0.0/33").is_none());
         assert!(parse_proxy_range("").is_none());
+
+        // A catch-all range would trust every client as a proxy. The API
+        // rejects it (and the data plane also ignores it for legacy rows).
+        for range in ["0.0.0.0/0", "::/0", "2001:db8::/0", "::ffff:0.0.0.0/96"]
+        {
+            let parsed = parse_proxy_range(range).expect("parses as CIDR");
+            assert!(
+                proxy_range_covers_all_addresses(&parsed),
+                "{range} must be detected as catch-all"
+            );
+        }
+        for range in [
+            "127.0.0.1/32",
+            "10.0.0.0/8",
+            "0.0.0.0/1",
+            "::1/128",
+            "::/1",
+            "::ffff:10.0.0.0/104",
+        ] {
+            let parsed = parse_proxy_range(range).expect("parses as CIDR");
+            assert!(
+                !proxy_range_covers_all_addresses(&parsed),
+                "{range} is not catch-all"
+            );
+        }
     }
 
     #[test]

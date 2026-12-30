@@ -724,7 +724,8 @@ impl ProxyTrust {
                 .iter()
                 .filter_map(|range| {
                     let raw = range.trim();
-                    raw.parse::<IpNet>()
+                    let net = raw
+                        .parse::<IpNet>()
                         // Same reason as `TrustedProxies::parse`: peers are
                         // compared in canonical form, so a mapped prefix has
                         // to be the IPv4 network it stands for.
@@ -733,7 +734,12 @@ impl ProxyTrust {
                             raw.parse::<IpAddr>()
                                 .map(|ip| IpNet::from(ip.to_canonical()))
                         })
-                        .ok()
+                        .ok()?;
+                    // `0.0.0.0/0`, `::/0` (and the mapped `/96`) would make
+                    // every client a trusted proxy and let anyone forge the
+                    // forwarded address. Never honour them, including rows
+                    // stored before the API rejected them.
+                    (net.prefix_len() != 0).then_some(net)
                 })
                 .collect(),
         }
@@ -1694,6 +1700,35 @@ mod tests {
         );
         assert!(trust.peer_is_trusted("203.0.113.7".parse().unwrap()));
         assert!(!trust.peer_is_trusted("203.0.113.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn test_proxy_trust_ignores_catch_all_ranges() {
+        // A trusted proxy range covering every address would let any direct
+        // client spoof the forwarded address. These entries must never be
+        // honoured, even if an older row or a hand-edited config contains them.
+        let trust = ProxyTrust::new(
+            true,
+            "x-forwarded-for",
+            true,
+            &[
+                "0.0.0.0/0".to_string(),
+                "::/0".to_string(),
+                "::ffff:0.0.0.0/96".to_string(),
+                "10.0.0.0/8".to_string(),
+            ],
+        );
+        assert_eq!(1, trust.trusted_ranges.len());
+        assert!(trust.peer_is_trusted("10.0.0.1".parse().unwrap()));
+        assert!(!trust.peer_is_trusted("203.0.113.7".parse().unwrap()));
+        // Only catch-all ranges: trust nothing.
+        let none = ProxyTrust::new(
+            true,
+            "x-forwarded-for",
+            true,
+            &["0.0.0.0/0".to_string(), "::/0".to_string()],
+        );
+        assert!(!none.peer_is_trusted("127.0.0.1".parse().unwrap()));
     }
 
     #[test]

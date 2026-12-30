@@ -33,6 +33,7 @@ use crate::api::challenge::challenge_level;
 use crate::api::ip_rules::ip_action;
 use crate::api::site_basic_auth as site_basic_auth_api;
 use crate::api::site_oidc as site_oidc_api;
+use crate::api::sites::proxy_range_covers_all_addresses;
 use crate::api::ssl::uncovered_site_hostnames;
 use crate::api::waf_settings::{
     clamp_body_stage_timeout_secs, DEFAULT_BODY_STAGE_TIMEOUT_SECS,
@@ -2240,17 +2241,27 @@ async fn load_site_policies(
 
 /// Merges a site's hand-entered trusted-proxy ranges with the ranges of the
 /// IP groups it references. Only enabled groups contribute (a disabled group
-/// stops widening the trust scope); duplicates are removed. Agents receive
-/// only the merged flat list, so the data plane stays group-agnostic.
+/// stops widening the trust scope); duplicates and catch-all ranges (`/0`,
+/// including legacy stored rows) are removed. Agents receive only the merged
+/// flat list, so the data plane stays group-agnostic.
 fn merge_trusted_proxy_ranges(
     site_ranges: &[String],
     group_ids: &[Uuid],
     groups: &HashMap<Uuid, Vec<String>>,
 ) -> Vec<String> {
-    let mut merged = site_ranges.to_vec();
+    let mut merged: Vec<String> = site_ranges
+        .iter()
+        .filter(|range| !proxy_range_covers_all_addresses(range))
+        .cloned()
+        .collect();
     for group_id in group_ids {
         if let Some(ranges) = groups.get(group_id) {
-            merged.extend(ranges.iter().cloned());
+            merged.extend(
+                ranges
+                    .iter()
+                    .filter(|range| !proxy_range_covers_all_addresses(range))
+                    .cloned(),
+            );
         }
     }
     merged.sort();
@@ -3567,6 +3578,29 @@ mod tests {
         let missing =
             merge_trusted_proxy_ranges(&site, &[Uuid::max()], &groups);
         assert_eq!(missing, site);
+
+        // Catch-all ranges (legacy rows or a manually edited group) must
+        // never be sent to an agent as trusted proxies.
+        let unsafe_site = vec![
+            "0.0.0.0/0".to_string(),
+            "::/0".to_string(),
+            "10.0.0.0/8".to_string(),
+        ];
+        let unsafe_groups = HashMap::from([(
+            group_id,
+            vec![
+                "::ffff:0.0.0.0/96".to_string(),
+                "203.0.113.0/24".to_string(),
+            ],
+        )]);
+        assert_eq!(
+            merge_trusted_proxy_ranges(
+                &unsafe_site,
+                &[group_id],
+                &unsafe_groups
+            ),
+            vec!["10.0.0.0/8".to_string(), "203.0.113.0/24".to_string()]
+        );
     }
 
     fn ip_rule_model(

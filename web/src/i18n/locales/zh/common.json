@@ -3352,6 +3352,8 @@
         "ranges": "代理信任 IP 范围",
         "rangesHint": "每行一个 CIDR（也接受单个 IP）。只有直连地址落在这些范围内的节点才允许设置可信头；留空表示完全不信任任何转发头。",
         "rangesInvalid": "存在无效的 CIDR 或 IP 地址",
+        "rangesUnbounded": "不能使用覆盖所有地址的范围（如 0.0.0.0/0 或 ::/0）：这会把所有客户端当作可伪造来源 IP 的代理。请只填写实际反向代理的 IP 或 CIDR。",
+        "rangesRequired": "开启反向代理信任时，必须至少填写一个代理 IP/CIDR 或选择一个非空的 IP 组；否则请关闭该开关。",
         "header": "信任的请求头",
         "headerHint": "仅接受合法 IP 值，解析失败时回退为连接地址",
         "headerXff": "X-Forwarded-For（默认）",

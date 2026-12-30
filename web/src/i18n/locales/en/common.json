@@ -3352,6 +3352,8 @@
         "ranges": "Trusted proxy ranges",
         "rangesHint": "One CIDR (or bare IP) per line. Only direct peers inside these ranges may set the trusted header — leave empty and no forwarded header is trusted at all.",
         "rangesInvalid": "One of the ranges is not a valid CIDR or IP address",
+        "rangesUnbounded": "A range covering every address (0.0.0.0/0 or ::/0) would trust every client as a proxy and let it forge its source IP. List only the real proxy IPs or CIDRs.",
+        "rangesRequired": "Add at least one trusted proxy IP/CIDR or select a non-empty IP group, or turn off reverse-proxy trust.",
         "header": "Trusted header",
         "headerHint": "Only valid IP values are accepted; resolution falls back to the peer address on failure",
         "headerXff": "X-Forwarded-For (default)",

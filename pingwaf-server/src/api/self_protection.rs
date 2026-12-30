@@ -51,6 +51,7 @@ use pingwaf_waf::{
 };
 
 use crate::api::error::error_response;
+use crate::api::sites::proxy_range_covers_all_addresses;
 use crate::api::state::AppState;
 use crate::auth::jwt::verify_user_token;
 use crate::models::api_protection::{action, waf_mode};
@@ -440,8 +441,17 @@ pub async fn refresh(
     let settings = load_settings(db).await?;
     let allowlist = effective_allowlist(db, &settings).await?;
     let waf_blocking = settings.waf_mode == waf_mode::BLOCK;
-    let (trusted_proxies, invalid) =
-        Allowlist::parse(&settings.trusted_proxy_ranges);
+    let (trusted_ranges, unbounded): (Vec<_>, Vec<_>) = settings
+        .trusted_proxy_ranges
+        .iter()
+        .partition(|range| !proxy_range_covers_all_addresses(range));
+    if !unbounded.is_empty() {
+        tracing::warn!(
+            ranges = ?unbounded,
+            "ignoring all-address control-plane trusted proxy ranges"
+        );
+    }
+    let (trusted_proxies, invalid) = Allowlist::parse(trusted_ranges);
     if !invalid.is_empty() {
         tracing::warn!(
             entries = ?invalid,

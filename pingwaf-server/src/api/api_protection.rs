@@ -27,6 +27,7 @@ use crate::api::common::{non_empty, Page, Pagination};
 use crate::api::error::ApiError;
 use crate::api::logs::{free_text_filter, resolve_window, text_filter};
 use crate::api::self_protection;
+use crate::api::sites::proxy_range_covers_all_addresses;
 use crate::api::state::AppState;
 use crate::auth::AuthUser;
 use crate::models::api_protection::{
@@ -248,6 +249,15 @@ async fn update(
             return Err(ApiError::BadRequest(format!(
                 "invalid trusted proxy entries (expected an address or CIDR): {}",
                 invalid.join(", ")
+            )));
+        }
+        if let Some(range) = ranges
+            .iter()
+            .find(|range| proxy_range_covers_all_addresses(range))
+        {
+            return Err(ApiError::BadRequest(format!(
+                "trusted proxy range '{range}' covers every address; \
+                 list only the reverse proxy IPs or CIDRs that connect to the control plane"
             )));
         }
         prospective.trusted_proxy_ranges = ranges;

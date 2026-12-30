@@ -435,22 +435,61 @@ export function isValidIpLiteral(value: string): boolean {
 }
 
 /**
- * Parses the ranges textarea (one CIDR or bare IP per line). Returns the
- * list, or null when any entry is malformed.
+ * Whether a range covers every address of its family: any `/0`, or the
+ * IPv4-mapped `::ffff:0.0.0.0/96` which the data plane canonicalises to
+ * `0.0.0.0/0`. Such a value makes every client a trusted proxy and lets it
+ * forge the forwarded address, so the server rejects it and the UI blocks it.
  */
-export function parseTrustedRanges(raw: string): string[] | null {
+export function isUnboundedTrustedRange(value: string): boolean {
+  const parts = value.trim().split('/')
+  if (parts.length !== 2 || !/^\d+$/.test(parts[1])) return false
+  if (Number(parts[1]) === 0) return true
+  if (Number(parts[1]) !== 96 || !parts[0].includes(':')) return false
+  try {
+    return new URL(`http://[${parts[0]}]/`).hostname === '[::ffff:0:0]'
+  } catch {
+    return false
+  }
+}
+
+export type TrustedRangesIssue = 'invalid' | 'unbounded'
+
+function analyzeTrustedRanges(
+  raw: string,
+): { ranges: string[]; issue: TrustedRangesIssue | null } {
   const ranges: string[] = []
   for (const line of raw.split(/\r?\n|,/)) {
     const value = line.trim()
     if (!value) continue
     const parts = value.split('/')
-    if (parts.length > 2 || !isValidIpLiteral(parts[0])) return null
+    if (parts.length > 2 || !isValidIpLiteral(parts[0])) {
+      return { ranges: [], issue: 'invalid' }
+    }
     if (parts.length === 2) {
-      if (!/^\d+$/.test(parts[1])) return null
+      if (!/^\d+$/.test(parts[1])) {
+        return { ranges: [], issue: 'invalid' }
+      }
       const max = parts[0].includes(':') ? 128 : 32
-      if (Number(parts[1]) > max) return null
+      if (Number(parts[1]) > max) return { ranges: [], issue: 'invalid' }
+    }
+    if (isUnboundedTrustedRange(value)) {
+      return { ranges: [], issue: 'unbounded' }
     }
     ranges.push(value)
   }
-  return ranges
+  return { ranges, issue: null }
+}
+
+/** Validates the ranges textarea and distinguishes malformed from catch-all ranges. */
+export function trustedRangesIssue(raw: string): TrustedRangesIssue | null {
+  return analyzeTrustedRanges(raw).issue
+}
+
+/**
+ * Parses the ranges textarea (one CIDR or bare IP per line). Returns the
+ * list, or null when any entry is malformed or covers every address.
+ */
+export function parseTrustedRanges(raw: string): string[] | null {
+  const { ranges, issue } = analyzeTrustedRanges(raw)
+  return issue === null ? ranges : null
 }

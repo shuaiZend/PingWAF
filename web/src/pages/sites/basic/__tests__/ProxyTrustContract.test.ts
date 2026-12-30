@@ -2,13 +2,16 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
+  isUnboundedTrustedRange,
   isTrustedHeaderPreset,
   normalizeTrustedHeader,
+  parseTrustedRanges,
   TRUSTED_HEADER_CUSTOM,
   TRUSTED_HEADER_DENYLIST,
   TRUSTED_HEADER_MAX_LENGTH,
   TRUSTED_HEADER_OPTIONS,
   trustedHeaderIssue,
+  trustedRangesIssue,
 } from '../types'
 
 const read = (path: string) => readFileSync(resolve(process.cwd(), path), 'utf8')
@@ -144,6 +147,42 @@ describe('ProxyTrustCard custom entry', () => {
       for (const key of ['empty', 'tooLong', 'invalidChars', 'denied', 'forwarded']) {
         expect(trust.headerErrors[key], `${lang}.headerErrors.${key}`).toBeTruthy()
       }
+    }
+  })
+})
+
+describe('trusted proxy range guardrails', () => {
+  it('rejects catch-all ranges while keeping normal proxy scopes', () => {
+    for (const range of ['0.0.0.0/0', '::/0', '2001:db8::/0', '::ffff:0.0.0.0/96']) {
+      expect(trustedRangesIssue(range), range).toBe('unbounded')
+      expect(parseTrustedRanges(range), range).toBeNull()
+      expect(isUnboundedTrustedRange(range), range).toBe(true)
+    }
+    for (const range of ['127.0.0.1/32', '10.0.0.0/8', '0.0.0.0/1', '203.0.113.7', '2001:db8::/32', '::ffff:10.0.0.0/104']) {
+      expect(trustedRangesIssue(range), range).toBeNull()
+      expect(parseTrustedRanges(range), range).toEqual([range])
+    }
+  })
+
+  it('distinguishes malformed ranges from catch-all ranges', () => {
+    expect(trustedRangesIssue('not-an-ip')).toBe('invalid')
+    expect(trustedRangesIssue('10.0.0.0/33')).toBe('invalid')
+    expect(trustedRangesIssue('::ffff:0.0.0.0/129')).toBe('invalid')
+    expect(trustedRangesIssue('10.0.0.0/8\n0.0.0.0/0')).toBe('unbounded')
+  })
+
+  it('blocks save on an empty scope or a catch-all range and warns in every locale', () => {
+    const source = read('src/pages/sites/basic/ProxyTrustCard.tsx')
+    expect(source).toContain('trustedRangesIssue')
+    expect(source).toContain('isUnboundedTrustedRange')
+    expect(source).toContain('pages.basic.proxyTrust.rangesRequired')
+    expect(source).toContain('pages.basic.proxyTrust.rangesUnbounded')
+    expect(source).toContain('error={rangesError}')
+    for (const lang of ['en', 'zh', 'ja']) {
+      const json = JSON.parse(read(`src/i18n/locales/${lang}/common.json`))
+      const trust = json.pages.basic.proxyTrust
+      expect(trust.rangesUnbounded, lang).toBeTruthy()
+      expect(trust.rangesRequired, lang).toBeTruthy()
     }
   })
 })

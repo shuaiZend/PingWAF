@@ -633,6 +633,9 @@ curl -k -H "Authorization: Bearer $TOKEN" \
 - 信任仍是**严格**的：只有直连对端落在 `trusted_proxy_ranges`（或
   `trusted_proxy_group_ids` 引用组的范围）内才采信该头，范围为空表示不信任任何
   转发头。范围应尽量收窄，过宽（如 `0.0.0.0/0`）会让范围内任意主机伪造客户端 IP。
+  覆盖所有地址的范围（`0.0.0.0/0`、`::/0`、IPv4 映射的 `::ffff:0.0.0.0/96`）会以
+  `400` 拒绝；控制台也会报错，并要求启用反向代理信任时至少有一个生效范围。旧数据中
+  残留的全地址范围会被数据面忽略。
 
 详见：[PUT /sites/{site_id}](../api.md#put-sitessite_id)。
 

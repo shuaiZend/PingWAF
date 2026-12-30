@@ -23,6 +23,16 @@ verbatim for reference and attribution, and is not maintained here.
 
 ### Security
 
+- **Trusted-proxy ranges covering every address are refused.** A site's
+  reverse-proxy trust range of `0.0.0.0/0`, `::/0` (or the IPv4-mapped
+  `::ffff:0.0.0.0/96`) would treat every direct client as a trusted proxy,
+  letting anyone forge `X-Forwarded-For` and bypass IP blocks, rate limits and
+  audit logs. The Sites and API-protection endpoints now reject catch-all
+  ranges with `400`; the Sites console shows an inline error and also refuses
+  to save proxy trust enabled without any effective range. The data plane
+  ignores catch-all ranges as a backstop for legacy rows. Fixes issue #189's
+  follow-up hardening.
+
 - **Bodies with an over-long or failed `Content-Encoding` chain are no longer
   reported as inspected.** `decode_body` used to fall back to
   `BodyInspection::Inspected` when `decompress()` returned `None` — for more

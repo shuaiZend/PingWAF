@@ -184,6 +184,14 @@ its own address and the header is ignored. Two consequences follow:
   cloud region) lets any host inside it forge the header and impersonate a
   visitor's IP, which defeats IP block lists and CC rules.
 
+The console requires at least one effective range (a manual entry or a
+non-empty selected IP group) before proxy trust can be saved as enabled. It
+also refuses ranges that cover every address (`0.0.0.0/0`, `::/0`, or the
+IPv4-mapped `::ffff:0.0.0.0/96`), and the API does the same; the data plane
+ignores such ranges if an older row still contains one. Every client behind
+another public peer can supply a forwarded header, so a catch-all range is
+never safe.
+
 ### Forwarded headers to the origin
 
 Trust decides what this proxy *believes*; the forwarding mode decides what the

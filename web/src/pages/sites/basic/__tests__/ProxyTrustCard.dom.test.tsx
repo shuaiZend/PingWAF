@@ -192,4 +192,40 @@ describe('ProxyTrustCard custom trusted header', () => {
     expect(switches[1].disabled).toBe(false)
     expect(container.textContent).toContain('pages.basic.proxyTrust.lastHopHint')
   })
+
+  it('shows an inline error when trust is enabled with no effective proxy range', async () => {
+    await render(
+      <ProxyTrustCard
+        site={site({ trusted_proxy_ranges: [], trusted_proxy_group_ids: [] })}
+        ipGroups={[]}
+      />,
+    )
+    expect(container.textContent).toContain(
+      'pages.basic.proxyTrust.rangesRequired',
+    )
+  })
+
+  it('rejects a catch-all trusted range instead of letting anyone spoof the client IP', async () => {
+    await render(
+      <ProxyTrustCard
+        site={site({ trusted_proxy_ranges: ['0.0.0.0/0'] })}
+        ipGroups={[]}
+      />,
+    )
+    expect(container.textContent).toContain(
+      'pages.basic.proxyTrust.rangesUnbounded',
+    )
+  })
+
+  it('does not demand ranges when proxy trust is disabled', async () => {
+    await render(
+      <ProxyTrustCard
+        site={site({ trust_proxy_headers: false, trusted_proxy_ranges: [] })}
+        ipGroups={[]}
+      />,
+    )
+    expect(container.textContent).not.toContain(
+      'pages.basic.proxyTrust.rangesRequired',
+    )
+  })
 })
