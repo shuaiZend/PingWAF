@@ -4848,8 +4848,10 @@ data-plane gateway configuration does not read this field, and
 Create a provider. Validation failures are `400 bad_request` with a stable
 message: `name` is trimmed 1–128 characters and must be unique (`a provider
 named '…' already exists`); `issuer` is an absolute http(s) URL of at most
-512 characters whose trailing `/` is stripped rather than rejected (the
-discovery URL is built by appending `/.well-known/openid-configuration`);
+512 characters, preserved verbatim including any trailing `/`. OIDC discovery
+and ID-token `iss` are compared byte-for-byte against this value, so an
+existing provider saved by an older release with its trailing `/` stripped may
+need to be saved again with the identity provider's exact issuer;
 `client_id` is 1–255 characters; `client_secret` is optional, at most 1024
 characters; `scopes` (optional) are deduplicated with `openid` forced first,
 at most 32 entries of at most 128 characters without whitespace. `enabled`
@@ -5977,7 +5979,17 @@ canonical console origin; the callback URL is
 issuers default to HTTPS and reject private/link-local hosts unless
 `allow_private_network` is explicitly enabled; `allow_insecure_http` is a
 development-only switch that permits non-loopback HTTP endpoints when enabled
-(subject to the private-network and special-address policy).
+(subject to the private-network and special-address policy). The console
+callback origin itself must use HTTPS, or HTTP only for a loopback host
+(`127.0.0.1`, `localhost` or `::1`); `allow_insecure_http` does not relax this
+callback rule. Configured issuers are preserved verbatim (including a trailing
+`/`) and compared exactly with discovery metadata and ID-token `iss`. OIDC
+discovery is strict: metadata must include `response_types_supported`,
+`subject_types_supported` and `id_token_signing_alg_values_supported`; token
+responses must include `token_type`; a JWKS `key_ops` value, when present, must
+be an array. Identity providers that omit these fields or use a different
+issuer spelling must be corrected to conform before Console OIDC login can
+succeed.
 
 ### GET /settings/proxy
 
@@ -7390,6 +7402,14 @@ either case), so external identity providers must be directly reachable; for
 ID-token verification, a token `kid` must match exactly when present, JWKs whose
 `use` / `key_ops` / `alg` are incompatible are rejected, and a `kid`-less token
 is accepted only when the JWKS contains exactly one usable signing key.
+Discovery and token handling are standards-strict across Console, portal and
+auth-center OIDC: discovery must include `response_types_supported`,
+`subject_types_supported` and `id_token_signing_alg_values_supported`, token
+responses must include `token_type`, and a present JWKS `key_ops` must be an
+array. Configured issuers are preserved verbatim (including a trailing `/`)
+and matched byte-for-byte against discovery metadata and ID-token `iss`;
+providers saved by older releases with the slash stripped may need their issuer
+re-saved to match the identity provider.
 
 The authentication-center tables (`auth_center_settings`, `auth_providers`,
 `auth_provider_bindings`, `auth_binding_secrets`, `auth_center_flows`,

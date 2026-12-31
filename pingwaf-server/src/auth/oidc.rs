@@ -148,12 +148,6 @@ impl std::fmt::Display for OidcError {
 
 impl std::error::Error for OidcError {}
 
-impl From<reqwest::Error> for OidcError {
-    fn from(err: reqwest::Error) -> Self {
-        Self(format!("OIDC request failed: {err}"))
-    }
-}
-
 impl From<super::oidc_http::OidcHttpError> for OidcError {
     fn from(err: super::oidc_http::OidcHttpError) -> Self {
         Self(err.to_string())
