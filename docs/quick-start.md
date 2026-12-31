@@ -437,6 +437,13 @@ cargo build --release --bin pingwaf --features full
 The binary lands at `target/release/pingwaf`. `--features full` enables tracing
 (OpenTelemetry/Sentry) and image optimisation; drop it for a smaller build.
 
+> **Use a release build for deployment and final acceptance.** Debug builds
+> may not embed the frontend assets (`/` can return `404 no frontend assets
+> embedded`) and must not be used as release/delivery artifacts. After building
+> the release binary, verify `/` and its JS/CSS assets return HTTP 200, and
+> record `pingwaf --version`, the commit SHA and the artifact SHA-256. See
+> [deployment.md → Release builds and acceptance artifacts](./deployment.md#release-builds-and-acceptance-artifacts).
+
 To build against rustls instead of OpenSSL:
 
 ```bash

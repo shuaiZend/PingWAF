@@ -444,6 +444,71 @@ fn parse_uuid(value: &str, label: &str) -> Result<Uuid, ApiError> {
         .map_err(|_| ApiError::BadRequest(format!("{label} is not a uuid")))
 }
 
+fn pg_sqlstate(err: &sea_orm::DbErr) -> Option<String> {
+    match err {
+        sea_orm::DbErr::Exec(sea_orm::RuntimeErr::SqlxError(
+            sea_orm::sqlx::Error::Database(db_err),
+        ))
+        | sea_orm::DbErr::Query(sea_orm::RuntimeErr::SqlxError(
+            sea_orm::sqlx::Error::Database(db_err),
+        )) => db_err.code().map(|code| code.into_owned()),
+        _ => None,
+    }
+}
+
+fn is_db_unique_violation(err: &sea_orm::DbErr) -> bool {
+    pg_sqlstate(err).as_deref() == Some("23505")
+}
+
+fn is_db_foreign_key_violation(err: &sea_orm::DbErr) -> bool {
+    pg_sqlstate(err).as_deref() == Some("23503")
+}
+
+fn map_provider_create_error(err: sea_orm::DbErr, name: &str) -> ApiError {
+    if is_db_unique_violation(&err) {
+        ApiError::BadRequest(format!(
+            "a provider named '{name}' already exists"
+        ))
+    } else {
+        err.into()
+    }
+}
+
+fn map_binding_create_error(err: sea_orm::DbErr, kind: &str) -> ApiError {
+    if is_db_unique_violation(&err) {
+        return if kind == "site" {
+            ApiError::Conflict(
+                "this site already has an identity provider binding; update or remove it first"
+                    .to_string(),
+            )
+        } else {
+            ApiError::BadRequest(
+                "a binding for this provider and consumer already exists"
+                    .to_string(),
+            )
+        };
+    }
+    if is_db_foreign_key_violation(&err) {
+        return if kind == "site" {
+            ApiError::NotFound("site not found".to_string())
+        } else {
+            ApiError::Conflict("provider no longer exists".to_string())
+        };
+    }
+    err.into()
+}
+
+fn map_provider_delete_error(err: sea_orm::DbErr) -> ApiError {
+    if is_db_foreign_key_violation(&err) {
+        ApiError::Conflict(
+            "provider is still referenced by bindings; remove them first"
+                .to_string(),
+        )
+    } else {
+        err.into()
+    }
+}
+
 async fn list_providers(
     State(state): State<AppState>,
     _admin: AdminUser,
@@ -474,9 +539,10 @@ async fn create_provider(
     let config = plugin
         .validate_provider_config(&payload.config)
         .map_err(ApiError::BadRequest)?;
+    let txn = state.db.begin().await?;
     if auth_provider::Entity::find()
         .filter(auth_provider::Column::Name.eq(name.as_str()))
-        .one(&state.db)
+        .one(&txn)
         .await?
         .is_some()
     {
@@ -495,8 +561,10 @@ async fn create_provider(
         created_at: Set(now),
         updated_at: Set(now),
     }
-    .insert(&state.db)
-    .await?;
+    .insert(&txn)
+    .await
+    .map_err(|err| map_provider_create_error(err, &name))?;
+    txn.commit().await?;
     tracing::info!(
         provider_id = %row.id,
         provider = %name,
@@ -594,7 +662,10 @@ async fn update_provider(
     active.config = Set(config);
     active.config_version = Set(next_config_version);
     active.updated_at = Set(Utc::now());
-    let updated = active.update(&txn).await?;
+    let updated = active
+        .update(&txn)
+        .await
+        .map_err(|err| map_provider_create_error(err, &name))?;
     let affected: Vec<Uuid> = auth_provider_binding::Entity::find()
         .filter(auth_provider_binding::Column::ProviderId.eq(updated.id))
         .all(&txn)
@@ -624,10 +695,15 @@ async fn delete_provider(
     Path(provider_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let id = parse_uuid(&provider_id, "provider id")?;
-    let row = load_provider(&state, id).await?;
+    let txn = state.db.begin().await?;
+    let row = auth_provider::Entity::find_by_id(id)
+        .lock_exclusive()
+        .one(&txn)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("provider not found".to_string()))?;
     let count = auth_provider_binding::Entity::find()
         .filter(auth_provider_binding::Column::ProviderId.eq(id))
-        .all(&state.db)
+        .all(&txn)
         .await?
         .len();
     if count > 0 {
@@ -636,8 +712,10 @@ async fn delete_provider(
         )));
     }
     auth_provider::Entity::delete_by_id(id)
-        .exec(&state.db)
-        .await?;
+        .exec(&txn)
+        .await
+        .map_err(map_provider_delete_error)?;
+    txn.commit().await?;
     tracing::info!(
         provider_id = %id,
         provider = %row.name,
@@ -994,31 +1072,6 @@ async fn create_binding(
     let config = plugin
         .validate_binding_config(&payload.config, &merged_secrets)
         .map_err(ApiError::BadRequest)?;
-    if find_target_binding(&state.db, provider.id, &kind, payload.consumer_id)
-        .await?
-        .is_some()
-    {
-        return Err(ApiError::BadRequest(
-            "a binding for this provider and consumer already exists"
-                .to_string(),
-        ));
-    }
-    if kind == "site" {
-        let occupied = auth_provider_binding::Entity::find()
-            .filter(auth_provider_binding::Column::ConsumerKind.eq("site"))
-            .filter(
-                auth_provider_binding::Column::ConsumerId
-                    .eq(payload.consumer_id.expect("validated site id")),
-            )
-            .one(&state.db)
-            .await?;
-        if occupied.is_some() {
-            return Err(ApiError::Conflict(
-                "this site already has an identity provider binding; update or remove it first"
-                    .to_string(),
-            ));
-        }
-    }
     let now = Utc::now();
     let binding_id = Uuid::new_v4();
     let txn = state.db.begin().await?;
@@ -1040,6 +1093,31 @@ async fn create_binding(
             "provider configuration is invalid; update it first".to_string(),
         ));
     }
+    if find_target_binding(&txn, locked_provider.id, &kind, payload.consumer_id)
+        .await?
+        .is_some()
+    {
+        return Err(ApiError::BadRequest(
+            "a binding for this provider and consumer already exists"
+                .to_string(),
+        ));
+    }
+    if kind == "site" {
+        let occupied = auth_provider_binding::Entity::find()
+            .filter(auth_provider_binding::Column::ConsumerKind.eq("site"))
+            .filter(
+                auth_provider_binding::Column::ConsumerId
+                    .eq(payload.consumer_id.expect("validated site id")),
+            )
+            .one(&txn)
+            .await?;
+        if occupied.is_some() {
+            return Err(ApiError::Conflict(
+                "this site already has an identity provider binding; update or remove it first"
+                    .to_string(),
+            ));
+        }
+    }
     let row = auth_provider_binding::ActiveModel {
         id: Set(binding_id),
         provider_id: Set(locked_provider.id),
@@ -1052,7 +1130,8 @@ async fn create_binding(
         updated_at: Set(now),
     }
     .insert(&txn)
-    .await?;
+    .await
+    .map_err(|err| map_binding_create_error(err, &kind))?;
     replace_binding_secrets(&txn, binding_id, plugin, &merged_secrets).await?;
     txn.commit().await?;
     tracing::info!(
@@ -2029,5 +2108,121 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+    #[derive(Debug)]
+    struct FakeDatabaseError {
+        code: &'static str,
+    }
+
+    impl std::fmt::Display for FakeDatabaseError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("fake database error")
+        }
+    }
+
+    impl std::error::Error for FakeDatabaseError {}
+
+    impl sea_orm::sqlx::error::DatabaseError for FakeDatabaseError {
+        fn message(&self) -> &str {
+            "fake database error"
+        }
+
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(std::borrow::Cow::Borrowed(self.code))
+        }
+
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(
+            &mut self,
+        ) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(
+            self: Box<Self>,
+        ) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> sea_orm::sqlx::error::ErrorKind {
+            sea_orm::sqlx::error::ErrorKind::Other
+        }
+    }
+
+    fn database_error_with_sqlstate(code: &'static str) -> sea_orm::DbErr {
+        sea_orm::DbErr::Exec(sea_orm::RuntimeErr::SqlxError(
+            sea_orm::sqlx::Error::Database(Box::new(FakeDatabaseError {
+                code,
+            })),
+        ))
+    }
+
+    #[test]
+    fn db_conflict_mapping_uses_sqlstate_without_text_or_record_not_inserted() {
+        let unique = || database_error_with_sqlstate("23505");
+        assert!(matches!(
+            map_provider_create_error(unique(), "keycloak"),
+            ApiError::BadRequest(message) if message.contains("keycloak")
+        ));
+        assert!(matches!(
+            map_binding_create_error(unique(), "site"),
+            ApiError::Conflict(_)
+        ));
+        assert!(matches!(
+            map_binding_create_error(unique(), "console"),
+            ApiError::BadRequest(_)
+        ));
+
+        let foreign_key = || database_error_with_sqlstate("23503");
+        assert!(matches!(
+            map_binding_create_error(foreign_key(), "site"),
+            ApiError::NotFound(_)
+        ));
+        assert!(matches!(
+            map_binding_create_error(foreign_key(), "console"),
+            ApiError::Conflict(_)
+        ));
+        assert!(matches!(
+            map_provider_delete_error(foreign_key()),
+            ApiError::Conflict(_)
+        ));
+
+        // Generic and text-only errors must not be reclassified as unique/FK
+        // constraint violations; RecordNotInserted is likewise not a reliable
+        // unique-conflict signal.
+        let duplicate_text = sea_orm::DbErr::Custom(
+            "duplicate key value violates unique constraint \
+             \"auth_providers_name_key\""
+                .to_string(),
+        );
+        let foreign_key_text = sea_orm::DbErr::Custom(
+            "update or delete violates foreign key constraint \
+             \"auth_provider_bindings_provider_id_fkey\""
+                .to_string(),
+        );
+        for err in [
+            sea_orm::DbErr::RecordNotInserted,
+            duplicate_text,
+            foreign_key_text,
+            database_error_with_sqlstate("40001"),
+        ] {
+            assert!(matches!(
+                map_provider_create_error(err, "keycloak"),
+                ApiError::Internal(_)
+            ));
+        }
+        assert!(matches!(
+            map_provider_delete_error(sea_orm::DbErr::RecordNotInserted),
+            ApiError::Internal(_)
+        ));
+        assert!(matches!(
+            map_provider_delete_error(sea_orm::DbErr::Custom(
+                "connection reset".to_string(),
+            )),
+            ApiError::Internal(_)
+        ));
     }
 }

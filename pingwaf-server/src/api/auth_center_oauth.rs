@@ -41,6 +41,26 @@ const FLOW_TTL_SECONDS: i64 = 600;
 const CODE_TTL_SECONDS: i64 = 120;
 const MAX_CREDENTIAL_USERNAME_BYTES: usize = 256;
 const MAX_CREDENTIAL_PASSWORD_BYTES: usize = 1024;
+const MAX_LOG_FIELD_CHARS: usize = 256;
+
+/// Bounds and neutralises untrusted text before it enters structured logs.
+/// Upstream query parameters and provider errors must not inject control
+/// characters or unbounded data into log lines.
+fn sanitize_log_value(raw: &str) -> String {
+    let mut sanitized = String::new();
+    for (index, ch) in raw.chars().enumerate() {
+        if index >= MAX_LOG_FIELD_CHARS {
+            sanitized.push_str("...");
+            break;
+        }
+        if ch.is_control() || ch == '\u{2028}' || ch == '\u{2029}' {
+            sanitized.push('?');
+        } else {
+            sanitized.push(ch);
+        }
+    }
+    sanitized
+}
 
 /// Router served on the center's loopback listener.
 pub fn oauth_router() -> Router<AppState> {
@@ -327,7 +347,7 @@ fn redirect_uri_transport_ok(url: &url::Url) -> bool {
         "https" => url.host_str().is_some(),
         "http" => url
             .host_str()
-            .is_some_and(crate::auth_center::settings::is_loopback_host),
+            .is_some_and(crate::net_policy::is_loopback_host),
         _ => false,
     }
 }
@@ -364,9 +384,12 @@ fn validate_site_redirect_uri(
     https_enabled: bool,
     redirect_uri: &str,
 ) -> Result<(), String> {
+    if crate::auth::oidc_http::raw_url_has_whitespace_or_control(redirect_uri) {
+        return Err("Site redirect_uri is invalid".to_string());
+    }
     let parsed = url::Url::parse(redirect_uri)
         .map_err(|_| "Site redirect_uri is invalid".to_string())?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
+    if crate::auth::oidc_http::url_has_userinfo(redirect_uri, &parsed) {
         return Err(
             "Site redirect_uri must not contain credentials".to_string()
         );
@@ -381,10 +404,17 @@ fn validate_site_redirect_uri(
         );
     }
     if !configured_redirect_url.is_empty() {
+        if crate::auth::oidc_http::raw_url_has_whitespace_or_control(
+            configured_redirect_url,
+        ) {
+            return Err("Site redirect_url is invalid".to_string());
+        }
         let configured = url::Url::parse(configured_redirect_url)
             .map_err(|_| "Site redirect_url is invalid".to_string())?;
-        if !configured.username().is_empty() || configured.password().is_some()
-        {
+        if crate::auth::oidc_http::url_has_userinfo(
+            configured_redirect_url,
+            &configured,
+        ) {
             return Err(
                 "Site redirect_url must not contain credentials".to_string()
             );
@@ -455,6 +485,12 @@ async fn validate_consumer_redirect<C: ConnectionTrait>(
     binding: &auth_provider_binding::Model,
     redirect_uri: &str,
 ) -> Result<(), Response> {
+    if crate::auth::oidc_http::raw_url_has_whitespace_or_control(redirect_uri) {
+        return Err(text_response(
+            StatusCode::BAD_REQUEST,
+            "Invalid redirect_uri",
+        ));
+    }
     let parsed = url::Url::parse(redirect_uri).map_err(|_| {
         text_response(StatusCode::BAD_REQUEST, "Invalid redirect_uri")
     })?;
@@ -464,7 +500,7 @@ async fn validate_consumer_redirect<C: ConnectionTrait>(
             "Invalid redirect_uri scheme",
         ));
     }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
+    if crate::auth::oidc_http::url_has_userinfo(redirect_uri, &parsed) {
         return Err(text_response(
             StatusCode::BAD_REQUEST,
             "redirect_uri must not contain credentials",
@@ -876,7 +912,8 @@ async fn authorize(
     {
         Ok(start) => start,
         Err(err) => {
-            tracing::warn!(error = %err, "unified authentication platform provider login start failed");
+            let error = sanitize_log_value(&err);
+            tracing::warn!(%error, "unified authentication platform provider login start failed");
             return text_response(
                 StatusCode::BAD_GATEWAY,
                 "Identity provider login failed",
@@ -960,6 +997,7 @@ async fn callback_inner(
     query: CallbackQuery,
 ) -> Response {
     if let Some(error) = query.error {
+        let error = sanitize_log_value(&error);
         tracing::warn!(%error, "unified authentication platform upstream provider returned error");
         return text_response(
             StatusCode::BAD_REQUEST,
@@ -1145,7 +1183,8 @@ async fn callback_inner(
     {
         Ok(identity) => identity,
         Err(err) => {
-            tracing::warn!(error = %err, "unified authentication platform provider login failed");
+            let error = sanitize_log_value(&err);
+            tracing::warn!(%error, "unified authentication platform provider login failed");
             return text_response(
                 StatusCode::BAD_GATEWAY,
                 "Identity provider login failed",
@@ -1530,17 +1569,20 @@ fn same_center_origin(
     let origin = headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-    let Ok(origin_url) = url::Url::parse(origin.trim()) else {
+        .unwrap_or_default()
+        .trim();
+    if crate::auth::oidc_http::raw_url_has_whitespace_or_control(origin) {
+        return false;
+    }
+    let Ok(origin_url) = url::Url::parse(origin) else {
         return false;
     };
-    let Ok(expected) =
-        url::Url::parse(settings.public_url.trim_end_matches('/'))
-    else {
+    let expected_raw = settings.public_url.trim_end_matches('/');
+    let Ok(expected) = url::Url::parse(expected_raw) else {
         return false;
     };
-    if !origin_url.username().is_empty()
-        || origin_url.password().is_some()
+    if crate::auth::oidc_http::url_has_userinfo(origin, &origin_url)
+        || crate::auth::oidc_http::url_has_userinfo(expected_raw, &expected)
         || origin_url.query().is_some()
         || origin_url.fragment().is_some()
         || (origin_url.path() != "/" && !origin_url.path().is_empty())
@@ -1711,8 +1753,9 @@ async fn login_submit(
             );
         },
         Err(CredentialAuthError::Unavailable(err)) => {
+            let error = sanitize_log_value(&err);
             tracing::warn!(
-                error = %err,
+                %error,
                 binding_id = %loaded.binding.id,
                 "unified authentication platform credential provider unavailable"
             );
@@ -2262,6 +2305,8 @@ mod tests {
             "http://app.example.com/oauth2/callback",
             "https://app.example.com/oauth2/callback?next=https://evil.test",
             "https://app.example.com.evil.test/oauth2/callback",
+            "https://@app.example.com/oauth2/callback",
+            "https://app.example.com/oauth2/callback\n",
         ] {
             assert!(
                 validate(rejected).is_err(),
@@ -2359,6 +2404,62 @@ mod tests {
             "http://app.example.com/callback",
         )
         .is_err());
+        assert!(validate_site_redirect_uri(
+            "app.example.com",
+            &[],
+            "https://@app.example.com/oauth2/callback",
+            "/ignored",
+            true,
+            "https://@app.example.com/oauth2/callback",
+        )
+        .is_err());
+        assert!(validate_site_redirect_uri(
+            "app.example.com",
+            &[],
+            configured,
+            "/ignored",
+            true,
+            "https://@app.example.com/oauth2/callback",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn center_origin_rejects_userinfo() {
+        let settings = auth_center_setting::Model {
+            id: 1,
+            enabled: true,
+            public_url: "https://auth.example.com".to_string(),
+            master_secret: String::new(),
+            private_key_der_b64: String::new(),
+            jwk_x: String::new(),
+            jwk_y: String::new(),
+            kid: String::new(),
+            config_version: 1,
+            updated_at: Utc::now(),
+        };
+        let origin = |value: &str| {
+            HeaderMap::from_iter([(
+                header::ORIGIN,
+                HeaderValue::from_str(value).unwrap(),
+            )])
+        };
+        assert!(same_center_origin(
+            &origin("https://auth.example.com"),
+            &settings
+        ));
+        assert!(!same_center_origin(
+            &origin("https://@auth.example.com"),
+            &settings
+        ));
+        assert!(!same_center_origin(
+            &origin("https://user@auth.example.com"),
+            &settings
+        ));
+        assert!(!same_center_origin(
+            &origin("https://evil.example.com"),
+            &settings
+        ));
     }
 
     #[test]
@@ -2371,5 +2472,14 @@ mod tests {
             parse_basic_auth(&headers),
             Some(("client".to_string(), "s3cret".to_string()))
         );
+    }
+    #[test]
+    fn untrusted_log_values_are_sanitized_and_bounded() {
+        assert_eq!(sanitize_log_value("invalid_client"), "invalid_client");
+        assert_eq!(sanitize_log_value("bad\nvalue\r\t"), "bad?value??");
+        let long = "x".repeat(MAX_LOG_FIELD_CHARS + 32);
+        let sanitized = sanitize_log_value(&long);
+        assert_eq!(sanitized.chars().count(), MAX_LOG_FIELD_CHARS + 3);
+        assert!(sanitized.ends_with("..."));
     }
 }

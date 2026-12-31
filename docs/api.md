@@ -7369,11 +7369,15 @@ Binding secrets, the platform master secret and the ES256 signing key are sealed
 at rest with `PINGWAF_SECRET_KEY` (AES-256-GCM); each ciphertext is bound to its
 owning setting field or `(binding_id, field)` through AES-GCM associated data,
 and management input whose plaintext starts with the reserved `enc:v1:` prefix
-is rejected. Legacy plaintext rows remain readable, while storing or rotating
-secrets without the key is refused (fail closed). Changing or rotating
-`PINGWAF_SECRET_KEY` does not re-encrypt existing rows: previously sealed
-authentication-center values then fail to decrypt until the original key is
-restored, so keep the key backed up and stable. Provider plugins are built in: `oidc` (OpenID Connect discovery/ID token),
+is rejected. Legacy plaintext rows remain readable and are preserved for compatibility;
+they are not automatically encrypted/migrated, and while legacy plaintext
+settings material exists, updating unrelated settings fields may still
+succeed without the key. Creating or modifying a binding secret or platform
+signing material without the key is refused (fail closed) and never falls
+back to plaintext. Changing or rotating `PINGWAF_SECRET_KEY` does not re-encrypt
+existing rows: previously sealed authentication-center values then fail to
+decrypt until the original key is restored, so keep the key backed up and
+stable. Provider plugins are built in: `oidc` (OpenID Connect discovery/ID token),
 `oauth2` (authorization code + userinfo with configurable claim names) and
 `ldap` (credential form backed by bind/search against LDAPS or explicit
 `ldap://`/StartTLS). The OAuth2 plugin uses the Rust `oauth2` crate for
@@ -7456,7 +7460,9 @@ explicitly answers HTTP 400/401 with `invalid_client`; the fallback form carries
 both `client_id` and `client_secret`. Token responses must include a
 `token_type` of `Bearer` (case-insensitive); missing, empty or other token types
 are rejected before calling userinfo. The OAuth2 connection test is an
-authorization endpoint reachability check only.
+authorization endpoint reachability check only (see
+`POST /auth-center/providers/{provider_id}/test` for the exact `ok`/`details`
+semantics).
 LDAP uses `subject_attribute` and falls back to the directory entry DN when the
 attribute is absent (moving or renaming an entry then changes the subject).
 Credential login always searches for the user entry before binding as that
@@ -7486,6 +7492,38 @@ from the locked row (failing explicitly on version overflow) and invalidate the
 affected flow/code rows in that same transaction. A stale flow or code can
 therefore not complete against the old configuration, including callbacks
 already in flight; the consumer simply restarts login.
+
+#### Downstream client credentials (P1 scope)
+
+The unified authentication platform is an internal authentication platform for
+PingWAF's own consumers (Console, Portal and Sites in the planned P2 migration).
+P1 does not provide credential management for arbitrary third-party OIDC/OAuth2
+clients, and no management API returns, displays, exports or resets a downstream
+client secret.
+
+- A binding's downstream `client_id` is deterministically
+  `binding-{consumer_kind}-{binding_id}`.
+- Its downstream `client_secret` is derived internally by the platform from the
+  platform master secret and the binding UUID using the existing HMAC-SHA256
+  helper (`client_secret_for_binding` in
+  `pingwaf-server/src/auth_center/runtime.rs`). The token endpoint continues to
+  authenticate downstream clients with this derived secret; existing client
+  authentication at the token endpoint is unchanged.
+- P2 internal consumers must call that single derivation helper instead of
+  reimplementing or copying the HMAC algorithm. The master secret remains
+  platform-owned and must never be distributed to consumers or downstream
+  clients.
+- Rotating or replacing the platform master secret changes every derived
+  downstream client secret at once; all consumers must be updated together, and
+  there is no online master-secret rotation endpoint.
+- The `secrets` shown by the binding management API are upstream provider
+  secrets (for example an upstream OIDC/OAuth2 `client_secret` or LDAP
+  `bind_password`), masked as `***` or `""`; they are not the derived downstream
+  client secret.
+
+Third-party client onboarding, if needed later, requires a separate design for
+credential creation, reset, one-time display, audit and rotation; P1 does not
+add a downstream secret query/display/reset API.
 
 #### Cluster deployment and security notes
 
@@ -7592,8 +7630,19 @@ discovery plus endpoint/network validation; for OAuth2: authorization endpoint
 reachability only, not a token/userinfo exchange; for LDAP: connection and
 optional service bind, with a warning when subject attributes may fall back to
 entry DN). Returns `{ "ok": true, "kind", "details" }` on success;
-validation/config errors are `400` and upstream failures `502 bad_gateway`.
+validation/config errors are `400` and upstream failures are `502 bad_gateway`.
 Secrets are never included in the response.
+
+For OAuth2 specifically, `ok: true` means only that the authorization endpoint
+was reachable: the connection test sends a request and treats `404` and `5xx`
+responses as failures, while other responses (including `400` and other `4xx`
+statuses) are treated as reachable and do not by themselves indicate a
+configuration error. `details.check` is `authorization_endpoint_reachability`,
+`details.reachable` is `true`, and `details.status` records the observed HTTP
+status code (the response also echoes the configured endpoints). The connection
+test does not verify client credentials/secrets, token exchange, the userinfo
+endpoint or a complete login flow; use a real Authorization Code flow to
+validate full OAuth2 configuration.
 
 ### GET /auth-center/bindings
 
@@ -7668,9 +7717,10 @@ items; administrators only.
 The platform's loopback listener (default `127.0.0.1:9082`, configurable with
 `PINGWAF_AUTH_CENTER_ADDR`) publishes the OIDC Provider facade under
 `{public_url}/auth-center`. Downstream clients use one binding's derived
-`client_id` (`binding-{consumer_kind}-{binding_id}`) and derived client secret;
-the upstream provider plugins (OIDC, OAuth2, LDAP) are hidden behind these
-endpoints.
+`client_id` (`binding-{consumer_kind}-{binding_id}`) and the platform-internally
+derived client secret (see "Downstream client credentials (P1 scope)" above; no
+management API exposes or resets it). The upstream provider plugins (OIDC,
+OAuth2, LDAP) are hidden behind these endpoints.
 Login state is one-time, cookie-bound and PKCE S256 protected; authorization
 codes are short-lived and consumed atomically. The listener is loopback-only;
 when a reverse proxy fronts it, it must overwrite `X-Real-IP` /

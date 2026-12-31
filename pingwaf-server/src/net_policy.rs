@@ -215,6 +215,18 @@ pub fn validate_host_literal(
     Ok(())
 }
 
+/// Whether `host` names localhost or a loopback IP literal. Shared by OIDC
+/// Client URL policy and Auth Center/public URL validation so both keep the
+/// same boundary semantics without OIDC depending on auth_center settings.
+pub fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+}
+
 fn is_internal_hostname(host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     if host.is_empty()
@@ -561,6 +573,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn loopback_host_detection_keeps_existing_semantics() {
+        for host in [
+            "localhost",
+            "LOCALHOST",
+            "127.0.0.1",
+            "127.0.0.2",
+            "::1",
+            "[::1]",
+            "[127.0.0.1]",
+        ] {
+            assert!(is_loopback_host(host), "{host} should be loopback");
+        }
+        for host in [
+            "",
+            "localhost.example.com",
+            "localhost.",
+            "10.0.0.1",
+            "192.168.1.1",
+            "example.com",
+            "127.0.0.1:80",
+        ] {
+            assert!(!is_loopback_host(host), "{host} should not be loopback");
+        }
+    }
+
     #[tokio::test]
     async fn http_client_rejects_hostname_resolving_to_private() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -588,14 +626,20 @@ mod tests {
             }
         });
 
-        // "localhost" resolves to loopback. The guarded client must reject it
-        // during connection-time resolution before any request is sent.
-        let url = format!("http://localhost:{}/probe", addr.port());
-        let blocked = build_http_client(false, Duration::from_secs(5))
-            .unwrap()
-            .get(&url)
-            .send()
-            .await;
+        // Deterministic injected DNS answer: the hostname resolves to loopback
+        // without depending on system resolver or /etc/hosts configuration.
+        let loopback = SocketAddr::from(([127, 0, 0, 1], addr.port()));
+        let lookup: TestLookupFn = Arc::new(move |_| Ok(vec![loopback]));
+        let url = format!("http://idp.test:{}/probe", addr.port());
+        let blocked = build_http_client_with_lookup(
+            false,
+            Duration::from_secs(5),
+            lookup.clone(),
+        )
+        .unwrap()
+        .get(&url)
+        .send()
+        .await;
         assert!(blocked.is_err(), "private DNS answer must be rejected");
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(
@@ -604,21 +648,29 @@ mod tests {
             "rejected hostname must not reach the target"
         );
 
-        let allowed = build_http_client(true, Duration::from_secs(5))
-            .unwrap()
-            .get(&url)
-            .send()
-            .await
-            .unwrap();
+        let allowed =
+            build_http_client_with_lookup(true, Duration::from_secs(5), lookup)
+                .unwrap()
+                .get(&url)
+                .send()
+                .await
+                .unwrap();
         assert_eq!(allowed.text().await.unwrap(), "ok");
         assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
-    async fn resolution_rejects_loopback_unless_explicitly_allowed() {
-        assert!(resolve_host("localhost", 80, false).await.is_err());
-        let addrs = resolve_host("localhost", 80, true).await.unwrap();
-        assert!(addrs.iter().all(|addr| addr.ip().is_loopback()));
+    async fn resolve_host_rejects_loopback_literals_unless_explicitly_allowed()
+    {
+        for literal in ["127.0.0.1", "[::1]"] {
+            assert!(
+                resolve_host(literal, 80, false).await.is_err(),
+                "{literal} must require opt-in"
+            );
+            let addrs = resolve_host(literal, 80, true).await.unwrap();
+            assert!(!addrs.is_empty());
+            assert!(addrs.iter().all(|addr| addr.ip().is_loopback()));
+        }
     }
 
     #[test]

@@ -407,8 +407,10 @@ fn normalize_scopes(value: &Value) -> Result<Vec<String>, String> {
                 "scope must be at most {MAX_SCOPE_LEN} characters"
             ));
         }
-        if scope.contains(char::is_whitespace) {
-            return Err(format!("scope '{scope}' must not contain whitespace"));
+        if !crate::auth::oidc::is_valid_scope_token(scope) {
+            return Err(format!(
+                "scope '{scope}' must be a valid scope token (no whitespace or invalid characters)"
+            ));
         }
         if !scopes.contains(&scope.to_string()) {
             scopes.push(scope.to_string());
@@ -441,13 +443,10 @@ fn normalize_extra_claims(
         if claim.is_empty() {
             continue;
         }
-        if claim.len() > 256 {
-            return Err(
-                "extra claim names must be at most 256 characters".to_string()
-            );
-        }
-        if !claims.contains(&claim.to_string()) {
-            claims.push(claim.to_string());
+        let claim =
+            crate::auth_center::validate_claim_name(claim, "extra claim")?;
+        if !claims.contains(&claim) {
+            claims.push(claim);
         }
     }
     Ok(claims)
@@ -469,7 +468,10 @@ fn validate_issuer(
         return Err("issuer must use https; http requires allow_insecure_http"
             .to_string());
     }
-    if !url.username().is_empty() || url.password().is_some() {
+    if crate::auth::oidc_http::raw_url_has_whitespace_or_control(value) {
+        return Err("issuer must be a valid URL".to_string());
+    }
+    if crate::auth::oidc_http::url_has_userinfo(value, &url) {
         return Err("issuer must not contain credentials".to_string());
     }
     if url.query().is_some() || url.fragment().is_some() {
@@ -572,6 +574,17 @@ mod tests {
                 &json!({"issuer": "https://u:p@idp.example.com"})
             )
             .is_err());
+        assert!(p
+            .validate_provider_config(
+                &json!({"issuer": "https://@idp.example.com"})
+            )
+            .unwrap_err()
+            .contains("credentials"));
+        assert!(p
+            .validate_provider_config(
+                &json!({"issuer": "https://idp.example.com\n/x"})
+            )
+            .is_err());
     }
 
     #[test]
@@ -666,5 +679,46 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("absolute http(s) URL"));
+    }
+    #[test]
+    fn binding_scope_and_claim_names_use_shared_validation() {
+        let p = plugin();
+        let config = p
+            .validate_binding_config(
+                &json!({
+                    "client_id": "pingwaf",
+                    "scopes": ["boundary!#[]~", "api://foo.bar/baz"],
+                    "extra_claims": ["groups", "custom:claim"]
+                }),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            config["scopes"],
+            json!(["openid", "boundary!#[]~", "api://foo.bar/baz"])
+        );
+        assert_eq!(config["extra_claims"], json!(["groups", "custom:claim"]));
+
+        for scope in ["bad scope", "email\"quoted", "email\\slash", "邮箱"] {
+            let err = p
+                .validate_binding_config(
+                    &json!({"client_id": "x", "scopes": [scope]}),
+                    &BTreeMap::new(),
+                )
+                .unwrap_err();
+            assert!(err.contains("scope"), "{scope}: {err}");
+        }
+        assert!(p
+            .validate_binding_config(
+                &json!({"client_id": "x", "extra_claims": ["bad claim"]}),
+                &BTreeMap::new(),
+            )
+            .is_err());
+        assert!(p
+            .validate_binding_config(
+                &json!({"client_id": "x", "extra_claims": ["bad\nclaim"]}),
+                &BTreeMap::new(),
+            )
+            .is_err());
     }
 }
