@@ -5871,6 +5871,19 @@ successful write pushes the new configuration to every agent immediately
 Console authentication has its own provider and policy surface, separate from
 site OIDC. All administration routes require the `admin` role.
 
+Console can also sign in through the unified authentication platform's OIDC
+Provider facade when `PINGWAF_CONSOLE_AUTH_CENTER_ENABLED=true` (default
+`false`), `console_auth_settings.oidc_enabled=true`, the platform is enabled,
+and a `consumer_kind=console` binding plus its provider are enabled. The
+feature is opt-in; turning the variable off rejects the Auth Center branch
+(start, callback, exchange and link) without touching the legacy Console OIDC,
+password or passkey paths. Auth Center Console login requires an explicit
+administrator-created/linked local account: unknown identities are rejected
+(`not_linked`), no account is auto-provisioned, no email-based merge occurs,
+and upstream claims never change Console roles. Auth Center ID tokens are used
+only to verify the external identity; Console still issues its own JWT access
+and refresh tokens after the one-time Console exchange code is traded in.
+
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET/PUT | `/console-auth/policy` | Read/update password, Passkey and OIDC switches |
@@ -5878,9 +5891,11 @@ site OIDC. All administration routes require the `admin` role.
 | GET/PUT/DELETE | `/console-auth/providers/{id}` | Provider detail/update/delete |
 | GET/POST | `/console-auth/providers/{id}/role-mappings` | List/create claim-to-role rules |
 | PUT/DELETE | `/console-auth/providers/{id}/role-mappings/{mapping_id}` | Update/delete a rule |
-| GET | `/console-auth/users/{user_id}/identities` | Linked external identities |
-| DELETE | `/console-auth/users/{user_id}/identities/{identity_id}` | Unlink an identity |
-| POST | `/console-auth/users/{user_id}/link/{provider_id}` | Start an explicit link flow; returns `{url}` and sets the state cookie |
+| GET | `/console-auth/users/{user_id}/identities` | Linked legacy Console OIDC identities |
+| DELETE | `/console-auth/users/{user_id}/identities/{identity_id}` | Unlink a legacy identity and revoke the user's sessions |
+| POST | `/console-auth/users/{user_id}/link/{provider_id}` | Start an explicit link flow; returns `{url}` and sets the state cookie; the id resolves a legacy provider or Auth Center Console binding when enabled |
+| GET | `/console-auth/users/{user_id}/auth-center-identities` | List Auth Center-linked identities for a user (admin only) |
+| DELETE | `/console-auth/users/{user_id}/auth-center-identities/{identity_id}` | Unlink an Auth Center identity (admin only; revokes the user's sessions and records an audit event) |
 
 Public login flow:
 
@@ -5891,10 +5906,50 @@ Public login flow:
 | POST | `/auth/oidc/exchange` | `{ "code": "..." }` → the normal token pair |
 
 `GET /auth/status` adds `password_enabled`, `oidc_enabled`, `oidc_only`,
-`break_glass_available` and `oidc_providers[]`. `client_secret` is always
-masked as `***` in provider responses. Console OIDC state is security state,
-not config-snapshot data: it is excluded from config versions/restore and must
-be covered by database backups.
+`break_glass_available` and `oidc_providers[]`; each provider carries
+`source: "legacy" | "auth_center"` (display metadata only — never used for an
+authorization decision). `client_secret` is always masked as `***` in provider
+responses. Console OIDC state and Console Auth Center state are security
+state, not config-snapshot data: they are excluded from config
+versions/restore and must be covered by database backups.
+
+When the Auth Center Console feature is enabled, `/api/v1/auth/oidc/{id}/start`,
+`/callback` and `/exchange` reuse these routes with server-side ID resolution:
+a UUID present in both `console_oidc_providers` and an Auth Center binding is
+rejected (never silently treated as legacy), the legacy branch keeps its exact
+behavior and response shape, and a client-supplied source is never trusted.
+Auth Center flows use a separate per-flow `HttpOnly` `SameSite=Lax` state
+cookie (duplicate names fail closed; at most 5 active flows per browser, with
+expired entries pruned), encrypt the PKCE verifier at rest with
+`PINGWAF_SECRET_KEY` (missing key or decryption failure fails closed and states
+are deleted after consumption/expiry), and keep the post-login path
+server-side: the callback redirect does not trust a `next` parameter, and the
+`exchange` response returns the verified `redirect_after` alongside the normal
+token pair for Auth Center codes. Each Auth Center Console state records the
+Auth Center settings, provider and binding `config_version` values captured at
+login/link start; the callback rejects and consumes a state when any of them no
+longer matches. Each Auth Center Console code records the linked identity, the
+user's `token_version`, and the settings/provider/binding `config_version`
+values current after token exchange (re-checked under the shared policy lock
+before creation), and the exchange rejects a code when any recorded version no
+longer matches, even after a disable/re-enable cycle. The exchange takes the
+shared Console OIDC policy advisory lock and revalidates, before issuing
+tokens, that the feature is still enabled, the Console OIDC policy and Auth
+Center platform/settings/provider/binding are still enabled and locally valid
+(including config and secret decryption), the configuration versions still
+match, the identity mapping still exists for the same user/binding/issuer, the
+user is still enabled with a valid role, and `token_version` is unchanged.
+Failed validation still consumes the one-time code; switching the feature flag
+off consumes any already-issued Auth Center code while legacy Console OIDC
+codes keep working. Console role-mapping
+writes and OIDC role recomputation use the same shared lock so a login cannot
+apply a pre-update role after sessions were revoked. Linking an Auth Center
+identity requires callback-time revalidation of the initiating administrator
+(still exists, enabled, admin, unchanged token_version), the target user, the
+binding, the captured settings/provider/binding configuration versions, and
+that the verified ID token issuer equals the current Auth Center issuer;
+issuer or configuration changes reject the link without creating an identity
+mapping. Links/unlinks emit structured audit events without secrets.
 
 ### GET /console-auth/policy
 
@@ -5957,21 +6012,43 @@ Unlink an identity and revoke the user's existing sessions.
 ### POST /console-auth/users/{}/link/{}
 
 Start an explicit OIDC link flow for a local user. Returns `{ "url": "..." }` and
-sets the short-lived state cookie.
+sets the short-lived state cookie. The id resolves a legacy Console provider or,
+when the Auth Center Console feature is enabled, an Auth Center Console binding.
 
-### GET /auth/oidc/{}/start
+### GET /console-auth/users/{}/auth-center-identities
 
-Start console OIDC login. Redirects to the provider with state, nonce and PKCE.
+List the Auth Center identities linked to a console user (admin only). Each item
+includes the identity id, binding id, issuer, subject, link time and last login
+time; no secrets or tokens are returned.
 
-### GET /auth/oidc/{}/callback
+### DELETE /console-auth/users/{}/auth-center-identities/{}
 
-Provider callback. Validates the ID token and redirects to the SPA with a
-single-use exchange code.
+Unlink an Auth Center identity from a console user (admin only). The identity
+must belong to that user (otherwise `404`); the operation revokes the user's
+sessions by bumping `token_version`, enforces the OIDC-only invariant and
+records a `console_auth_center_identity_unlinked` audit event.
+
+### GET /auth/oidc/{id}/start
+
+Start console OIDC login (legacy Console provider or, when enabled, Auth
+Center Console binding). Redirects to the provider with state, nonce and PKCE.
+For Auth Center bindings the state row stores an encrypted PKCE verifier,
+server-validated `next`, and a per-flow state cookie; the target comes from
+server-side ID resolution only.
+
+### GET /auth/oidc/{id}/callback
+
+Provider callback. Validates state/ID token and redirects to the SPA with a
+single-use exchange code. For Auth Center flows the callback URL does not carry
+`next`; the state row is consumed and deleted before the Auth Center token
+request (a timeout/network failure leaves it unusable and clears the cookie),
+and the exchange response contains the server-validated `redirect_after`.
 
 ### POST /auth/oidc/exchange
 
-Exchange `{ "code": "..." }` for the normal dashboard token pair. Codes expire
-after 60 seconds and are single-use.
+Exchange `{ "code": "..." }` for the normal dashboard token pair (plus
+`redirect_after` for Auth Center codes). Codes expire after 60 seconds and are
+single-use. Legacy Console OIDC responses remain unchanged.
 
 `PINGWAF_PUBLIC_URL` (or the legacy `PINGWAF_PASSKEY_ORIGIN`) must name the
 canonical console origin; the callback URL is
@@ -7369,11 +7446,15 @@ Binding secrets, the platform master secret and the ES256 signing key are sealed
 at rest with `PINGWAF_SECRET_KEY` (AES-256-GCM); each ciphertext is bound to its
 owning setting field or `(binding_id, field)` through AES-GCM associated data,
 and management input whose plaintext starts with the reserved `enc:v1:` prefix
-is rejected. Legacy plaintext rows remain readable, while storing or rotating
-secrets without the key is refused (fail closed). Changing or rotating
-`PINGWAF_SECRET_KEY` does not re-encrypt existing rows: previously sealed
-authentication-center values then fail to decrypt until the original key is
-restored, so keep the key backed up and stable. Provider plugins are built in: `oidc` (OpenID Connect discovery/ID token),
+is rejected. Legacy plaintext rows remain readable and are preserved for compatibility;
+they are not automatically encrypted/migrated, and while legacy plaintext
+settings material exists, updating unrelated settings fields may still
+succeed without the key. Creating or modifying a binding secret or platform
+signing material without the key is refused (fail closed) and never falls
+back to plaintext. Changing or rotating `PINGWAF_SECRET_KEY` does not re-encrypt
+existing rows: previously sealed authentication-center values then fail to
+decrypt until the original key is restored, so keep the key backed up and
+stable. Provider plugins are built in: `oidc` (OpenID Connect discovery/ID token),
 `oauth2` (authorization code + userinfo with configurable claim names) and
 `ldap` (credential form backed by bind/search against LDAPS or explicit
 `ldap://`/StartTLS). The OAuth2 plugin uses the Rust `oauth2` crate for
@@ -7456,7 +7537,9 @@ explicitly answers HTTP 400/401 with `invalid_client`; the fallback form carries
 both `client_id` and `client_secret`. Token responses must include a
 `token_type` of `Bearer` (case-insensitive); missing, empty or other token types
 are rejected before calling userinfo. The OAuth2 connection test is an
-authorization endpoint reachability check only.
+authorization endpoint reachability check only (see
+`POST /auth-center/providers/{provider_id}/test` for the exact `ok`/`details`
+semantics).
 LDAP uses `subject_attribute` and falls back to the directory entry DN when the
 attribute is absent (moving or renaming an entry then changes the subject).
 Credential login always searches for the user entry before binding as that
@@ -7486,6 +7569,38 @@ from the locked row (failing explicitly on version overflow) and invalidate the
 affected flow/code rows in that same transaction. A stale flow or code can
 therefore not complete against the old configuration, including callbacks
 already in flight; the consumer simply restarts login.
+
+#### Downstream client credentials (P1 scope)
+
+The unified authentication platform is an internal authentication platform for
+PingWAF's own consumers (Console, Portal and Sites in the planned P2 migration).
+P1 does not provide credential management for arbitrary third-party OIDC/OAuth2
+clients, and no management API returns, displays, exports or resets a downstream
+client secret.
+
+- A binding's downstream `client_id` is deterministically
+  `binding-{consumer_kind}-{binding_id}`.
+- Its downstream `client_secret` is derived internally by the platform from the
+  platform master secret and the binding UUID using the existing HMAC-SHA256
+  helper (`client_secret_for_binding` in
+  `pingwaf-server/src/auth_center/runtime.rs`). The token endpoint continues to
+  authenticate downstream clients with this derived secret; existing client
+  authentication at the token endpoint is unchanged.
+- P2 internal consumers must call that single derivation helper instead of
+  reimplementing or copying the HMAC algorithm. The master secret remains
+  platform-owned and must never be distributed to consumers or downstream
+  clients.
+- Rotating or replacing the platform master secret changes every derived
+  downstream client secret at once; all consumers must be updated together, and
+  there is no online master-secret rotation endpoint.
+- The `secrets` shown by the binding management API are upstream provider
+  secrets (for example an upstream OIDC/OAuth2 `client_secret` or LDAP
+  `bind_password`), masked as `***` or `""`; they are not the derived downstream
+  client secret.
+
+Third-party client onboarding, if needed later, requires a separate design for
+credential creation, reset, one-time display, audit and rotation; P1 does not
+add a downstream secret query/display/reset API.
 
 #### Cluster deployment and security notes
 
@@ -7592,8 +7707,19 @@ discovery plus endpoint/network validation; for OAuth2: authorization endpoint
 reachability only, not a token/userinfo exchange; for LDAP: connection and
 optional service bind, with a warning when subject attributes may fall back to
 entry DN). Returns `{ "ok": true, "kind", "details" }` on success;
-validation/config errors are `400` and upstream failures `502 bad_gateway`.
+validation/config errors are `400` and upstream failures are `502 bad_gateway`.
 Secrets are never included in the response.
+
+For OAuth2 specifically, `ok: true` means only that the authorization endpoint
+was reachable: the connection test sends a request and treats `404` and `5xx`
+responses as failures, while other responses (including `400` and other `4xx`
+statuses) are treated as reachable and do not by themselves indicate a
+configuration error. `details.check` is `authorization_endpoint_reachability`,
+`details.reachable` is `true`, and `details.status` records the observed HTTP
+status code (the response also echoes the configured endpoints). The connection
+test does not verify client credentials/secrets, token exchange, the userinfo
+endpoint or a complete login flow; use a real Authorization Code flow to
+validate full OAuth2 configuration.
 
 ### GET /auth-center/bindings
 
@@ -7639,7 +7765,11 @@ database foreign key.
 ### DELETE /auth-center/bindings/{binding_id}
 
 Delete a binding, its secret rows, unfinished login flows and issued
-authorization codes. Success returns `{ "deleted": true }`.
+authorization codes. A `console` binding that still has linked Auth Center
+Console identities is refused with `409 conflict`; unlink those identities via
+`DELETE /console-auth/users/{user_id}/auth-center-identities/{identity_id}`
+first, so deleting a binding cannot leave orphaned identity mappings. Success
+returns `{ "deleted": true }`.
 
 ### POST /auth-center/bindings/{binding_id}/test
 
@@ -7668,9 +7798,10 @@ items; administrators only.
 The platform's loopback listener (default `127.0.0.1:9082`, configurable with
 `PINGWAF_AUTH_CENTER_ADDR`) publishes the OIDC Provider facade under
 `{public_url}/auth-center`. Downstream clients use one binding's derived
-`client_id` (`binding-{consumer_kind}-{binding_id}`) and derived client secret;
-the upstream provider plugins (OIDC, OAuth2, LDAP) are hidden behind these
-endpoints.
+`client_id` (`binding-{consumer_kind}-{binding_id}`) and the platform-internally
+derived client secret (see "Downstream client credentials (P1 scope)" above; no
+management API exposes or resets it). The upstream provider plugins (OIDC,
+OAuth2, LDAP) are hidden behind these endpoints.
 Login state is one-time, cookie-bound and PKCE S256 protected; authorization
 codes are short-lived and consumed atomically. The listener is loopback-only;
 when a reverse proxy fronts it, it must overwrite `X-Real-IP` /
@@ -7727,9 +7858,18 @@ Render the platform credential form for a credential-based provider plugin
 (currently `ldap`). Requires the single-use `flow` query parameter created by
 `GET /auth-center/oauth2/authorize`; the flow is bound to the per-login state
 cookie, and expired/unknown flows or missing/duplicate cookies are refused.
-The page is served with `Cache-Control: no-store`, `Pragma: no-cache`,
-`Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`,
-`X-Content-Type-Options: nosniff` and a restrictive CSP.
+The page shows the escaped consuming application context and provider name
+(for example `PingWAF Console (console.example.com)`) and is served with
+`Cache-Control: no-store`, `Pragma: no-cache`, `Referrer-Policy: no-referrer`,
+`X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and a restrictive
+CSP whose `form-action` is fixed to `'self'`. The HTML carries
+`<meta name="referrer" content="origin">` so a browser form POST still sends
+the same-origin `Origin` header (with only the origin as referrer, never the
+one-time flow URL). On successful credential login the server returns a
+same-origin bridge page (200, `no-store`/`no-referrer`, strict CSP) whose
+meta-refresh navigation continues to the validated consumer callback; this
+keeps `form-action 'self'` strict even though browsers also apply it to
+redirects caused by a form submission.
 
 ### POST /auth-center/login
 

@@ -106,14 +106,42 @@ curl -sk -o /dev/null -w '%{http_code}\n' https://localhost:9080/healthz   # 期
 | `PINGWAF_ADMIN_BIND` / `PINGWAF_GRPC_BIND` | `0.0.0.0` / `127.0.0.1` | 控制台（9080）/gRPC（9090）发布地址。控制台默认发布到所有网卡，装完即可访问；请改为指定管理网地址，或用防火墙/反向代理限制，并在首次登录时改管理员口令。gRPC 默认仅环回，远程 agent 才需放开 |
 | `ADMIN_PASSWORD` | **无默认值（新库必填）** | 初始管理员口令；为空会让首次启动失败，而不是播种已知口令。安装器会生成随机口令并只打印一次；首次登录强制改密 |
 | `POSTGRES_PASSWORD` | `pingwaf`（开发回退） | PostgreSQL 口令；正式部署务必在 `.env` 设置随机值（compose 仍会回退到 `pingwaf`，安装器不生成该项） |
-| `PINGWAF_SECRET_KEY` | 未设置（密封功能必需） | 静态加密主密钥：加密通知渠道口令、AI Provider Key、备份目标凭据。**必须设为 32 字节随机值**；不设置则这些字段明文入库。安装器会生成（compose → `.env`；二进制 → `/etc/pingwaf/pingwaf.env` 0600）。无在线轮换，备份与轮换步骤见 [SECURITY.md](../../SECURITY.md#credentials-and-secrets) |
+| `PINGWAF_SECRET_KEY` | 未设置（密封功能必需） | 静态加密主密钥：加密通知渠道口令、AI Provider Key、备份目标凭据。**必须设为 32 字节随机值**；不设置则通知/AI/备份凭据明文入库。认证中心新增或修改 Binding Secret/签名材料时必须配置该 key，缺失时写入拒绝（fail-closed），不会降级为明文；历史明文仍可读取和兼容保留，但不会自动加密迁移（存在历史明文时，修改其他 Settings 字段仍可能成功）。Console Auth Center 登录状态使用同一实例 key 加密 PKCE verifier（AES-256-GCM + state 绑定 AAD），缺 key/解密失败 fail-closed，不回退明文；消费/过期时随 state 行删除密文，密钥变更后在途登录状态失效（用户重新登录即可，TTL ≤10 分钟）。安装器会生成（compose → `.env`；二进制 → `/etc/pingwaf/pingwaf.env` 0600）。无在线轮换，备份与轮换步骤见 [SECURITY.md](../../SECURITY.md#credentials-and-secrets) |
+| `PINGWAF_AUTH_CENTER_ADDR` | `127.0.0.1:9082` | 统一认证平台 OIDC Provider facade 与凭据登录页的环回监听地址，仅允许环回地址；同机多控制面实例必须分配不同地址。通过反向代理按平台 `public_url` 转发到该监听地址，禁止直接暴露公网 |
+| `PINGWAF_CONSOLE_AUTH_CENTER_ENABLED` | `false` | 是否启用 Console 通过统一认证平台 OIDC Provider facade 登录。需平台、Console Binding 及其 Provider 启用，且用户已由管理员显式创建/链接（不自动开户、不做上游 claim→角色映射）。关闭时后端拒绝 Auth Center start/callback/exchange/link，不影响旧 Console OIDC/密码/Passkey 路径、不删除数据。 |
 | `PINGWAF_JWT_SECRET` | `change-me-in-production` | JWT 签名密钥，至少 16 字符（建议 `openssl rand -hex 32`）；占位符会在首启时替换为随机持久化值 |
 | `PINGWAF_ALLOW_REGISTRATION` | 代码默认 `true`（Compose 设为 `false`） | 是否允许自助注册；生产务必设为 `false` |
 | `PINGWAF_CORS_ORIGINS` | 空（仅同源） | 允许的跨域来源；为空时**不下发 CORS 头**，只有同源调用可用 |
 | `PINGWAF_TLS_ENABLED` | `true` | 控制台/API 使用 HTTPS（自签证书，可上传正式证书）；反代终止 TLS 时可设 `false` |
 | `PINGWAF_PASSKEY_ENABLED` | `true` | 启用 Passkey 登录。Passkey 需要安全上下文：HTTPS 主机名或 `localhost`；反代后需设 `PINGWAF_PASSKEY_ORIGIN` |
+| `PINGWAF_PASSKEY_ORIGIN` | 由请求推导 | 浏览器访问控制台使用的精确 origin；反代终止 TLS 或使用外部域名时需显式设为实际对外 origin。未设置 `PINGWAF_PUBLIC_URL` 时，也作为 Console OIDC 回调 origin 的回退 |
+| `PINGWAF_PUBLIC_URL` | 由 `PINGWAF_PASSKEY_ORIGIN`/请求推导 | 控制台对外规范 origin，用于 Console OIDC 回调地址推导；反代后应显式设置，仅包含 scheme、host、可选 port，不含路径或尾斜杠 |
 
 其余变量（连接池、心跳、日志级别、Elasticsearch、限流等）见英文 [deployment.md → Configuration Reference](../deployment.md#configuration-reference)。
+
+### 5.1 统一认证平台（auth-center）部署说明
+
+- **密钥与数据持久化**：认证中心表（`auth_center_settings`、`auth_providers`、`auth_provider_bindings`、`auth_binding_secrets`、`auth_center_flows`、`auth_center_codes`）**不包含**在 `config-backups` 或配置版本快照中，必须纳入 PostgreSQL 级备份。短期 Flow/Code 保存明文 PKCE 状态、nonce 与过滤后 claims（TTL 内），数据库备份需按敏感数据保护。Binding Secret、平台 master secret 与 ES256 签名私钥使用 `PINGWAF_SECRET_KEY`（AES-256-GCM + 字段 AAD）密封。新增或修改认证中心 Binding Secret/签名材料时必须配置该 key，缺失时写入拒绝（fail-closed），不会降级明文；历史明文数据仍可读取并兼容保留，但**不会**自动加密迁移；存在历史明文时，单纯修改其他 Settings 字段（如 `enabled`、`public_url`）仍可能成功。`PINGWAF_SECRET_KEY` 必须独立备份并保持稳定：无在线轮换，丢失或变更后既有密文将无法解密，需恢复原 key；Console Auth Center 登录状态的 PKCE verifier 也使用该 key 加密（state 绑定 AAD，缺 key/解密失败 fail-closed，消费/过期随行删除，轮换后在途登录重新发起即可）。
+- **Console 登录接入**：`PINGWAF_CONSOLE_AUTH_CENTER_ENABLED` 默认 `false`；启用后 Console 复用 `/api/v1/auth/oidc/{id}/start|callback|exchange` 与 Auth Center Console Binding，不新增公网 Secret API、不自动创建用户、不做上游 claim 角色映射，仅支持管理员显式链接的本地账户；关闭开关即回滚（拒绝新入口，旧认证路径/旧数据保留，不自动删除）。
+- **监听与反向代理**：每个控制面实例在启动时无条件在 `PINGWAF_AUTH_CENTER_ADDR`（默认 `127.0.0.1:9082`，仅环回）启动监听；平台未启用时接口返回 `404`，启用后使用共享数据库配置生效。反向代理必须提供平台 `public_url`，并将 `/auth-center/` 路径前缀原样转发到该实例的环回监听地址，不能重写或去除此前缀。`public_url` 仅配置为 origin（例如 `https://sso.example.com`），不要写成 `https://sso.example.com/auth-center`。同机多实例需分别设置不同地址；所有实例必须共享同一 PostgreSQL、同一 `PINGWAF_SECRET_KEY` 与同一平台签名材料（存于 `auth_center_settings`）。可通过 `GET /api/v1/auth-center/settings` 的 `listener_running` 与结构化日志检查监听状态；管理目前通过 `/api/v1/auth-center/*` API 进行（见 [docs/api.md](api.md)）。
+- **Console Binding 回调地址与对外 origin**：`consumer_kind=console` 的预期回调地址为 `{console_origin}/api/v1/auth/oidc/{binding_id}/callback`。平台优先使用 `PINGWAF_PUBLIC_URL`，否则回退到 `PINGWAF_PASSKEY_ORIGIN`（会去除末尾斜杠）；两者都未配置时，回调校验返回 `403`（`Console public URL is not configured`）。请将 `PINGWAF_PUBLIC_URL` 与 `PINGWAF_PASSKEY_ORIGIN` 设置为实际对外访问的控制台 origin（HTTPS；仅回环开发允许 HTTP）并保持两者与部署域名一致；修改环境变量后需按实际部署方式重启服务使其生效。重定向 URI 采用精确匹配。
+- **真实客户端 IP 头**：认证中心 facade 与旧统一门户的限流仅在连接对端为环回反向代理时信任 `X-Real-IP` 或 `X-Forwarded-For` 最右一跳。反向代理**必须覆盖**这些头为实际连接地址，否则客户端可伪造头影响限流。全局可信代理/真实 IP 中间件属于独立基础设施专项。
+
+例如，当 `public_url = "https://sso.example.com"`、认证中心监听使用默认地址 `127.0.0.1:9082` 时，由 Nginx 终止 TLS 的反向代理应保留路径前缀：
+
+```nginx
+location /auth-center/ {
+    proxy_pass http://127.0.0.1:9082;
+
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+`proxy_pass` 故意不包含 URI 部分，Nginx 会原样转发 `/auth-center/...` 路径；不要把 `/auth-center/` 重写为 `/`。请按实际的 `PINGWAF_AUTH_CENTER_ADDR` 调整环回地址/端口，并让该 location 与旧统一门户、Console 的 location 互不冲突。
 
 ## 6. TLS
 
@@ -147,7 +175,7 @@ pg_dump -U pingwaf -d pingwaf -F c -f pingwaf_backup_$(date +%Y%m%d).dump
 pg_restore -U pingwaf -d pingwaf --clean pingwaf_backup_20260101.dump
 ```
 
-配置侧还应备份 `/etc/pingwaf/`、证书目录与 `.env`（权限 600）。注意：`PINGWAF_SECRET_KEY` 丢失时已密封的渠道/AI/备份凭据无法解密，需重新录入。
+配置侧还应备份 `/etc/pingwaf/`、证书目录与 `.env`（权限 600）。注意：`PINGWAF_SECRET_KEY` 丢失时已密封的渠道/AI/备份凭据、认证中心 Binding Secret 与平台签名材料无法解密，需恢复原 key 或重新录入。认证中心表不在 `config-backups` 中，必须通过 PostgreSQL 备份保护；多副本须共享同一数据库、同一 `PINGWAF_SECRET_KEY` 与平台签名材料。
 
 ## 9. 升级与回滚
 
@@ -184,3 +212,10 @@ pingwaf config rollback --scope global                    # 回滚配置版本
 ```
 
 详见英文 [deployment.md → Maintenance CLI](../deployment.md#maintenance-cli-break-glass)。
+
+## 11. Release 构建与验收要求
+
+- **最终部署和交付验收必须使用 Release 构建**：例如 `cargo build --locked --release --bin pingwaf --features full`，或使用官方发布的 release 产物；debug 构建不能作为最终交付/验收产物。
+- **前端资源在编译时内嵌**：控制台由 `rust-embed` 在编译时从 `web/dist/` 打包进二进制；构建 Rust 二进制前先构建前端（`make build-web`），并验证 release 产物的首页 `/` 及其 JS/CSS 静态资源返回 HTTP 200。
+- **不要误判 debug 构建**：debug 构建可能不内嵌前端资源，访问 `/` 返回 `404`（`no frontend assets embedded`）属于 debug 构建限制，不是 release 产品缺陷，应改用 release 构建验证。
+- **记录构建信息**：每次 Release 验收都应记录 `pingwaf --version`（含 commit SHA）、commit SHA、产物体积与 SHA-256。以下是 2026-12-31 P1 验收使用的示例（**仅作参考，不是未来版本的固定值，后续构建必须记录自身实际值**）：`pingwaf 0.33.41 (a9c302d7488496d00d16add49aa31a97ae867a97, tls=openssl)`，大小 `50,933,640` 字节，SHA-256 `f71bce03d213b13c2aef9686f993a21f227f469676cec0ba3c6acc0672c131e7`。

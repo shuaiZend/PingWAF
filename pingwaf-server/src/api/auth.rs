@@ -138,6 +138,10 @@ pub struct TokenResponse {
     /// Lifetime of `access_token` in seconds.
     pub expires_in: i64,
     pub user: UserResponse,
+    /// Server-validated post-login path for Auth Center console codes only.
+    /// Legacy Console OIDC keeps its existing callback `next` behavior.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redirect_after: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -202,6 +206,10 @@ pub struct AuthStatus {
 pub struct PublicOidcProvider {
     pub id: Uuid,
     pub name: String,
+    /// `legacy` for console_oidc_providers, `auth_center` for an enabled
+    /// Auth Center console binding. Display metadata only; never trusted for
+    /// authorization decisions.
+    pub source: String,
 }
 
 /// Routes contributed to `/api/v1`.
@@ -224,17 +232,38 @@ async fn status(
         .count(&state.db)
         .await?;
     let settings = crate::api::console_auth::load_settings(&state).await?;
-    let oidc_providers = console_oidc_provider::Entity::find()
-        .filter(console_oidc_provider::Column::Enabled.eq(true))
-        .order_by_asc(console_oidc_provider::Column::Name)
-        .all(&state.db)
-        .await?
-        .into_iter()
-        .map(|provider| PublicOidcProvider {
-            id: provider.id,
-            name: provider.name,
-        })
-        .collect();
+    let mut oidc_providers: Vec<PublicOidcProvider> =
+        console_oidc_provider::Entity::find()
+            .filter(console_oidc_provider::Column::Enabled.eq(true))
+            .order_by_asc(console_oidc_provider::Column::Name)
+            .all(&state.db)
+            .await?
+            .into_iter()
+            .map(|provider| PublicOidcProvider {
+                id: provider.id,
+                name: provider.name,
+                source: "legacy".to_string(),
+            })
+            .collect();
+    if state.config.console_auth_center_enabled && settings.oidc_enabled {
+        let auth_center_choices =
+            crate::auth_center::consumer::console_login_bindings(&state.db)
+                .await
+                .map_err(ApiError::internal_generic)?;
+        oidc_providers.extend(auth_center_choices.into_iter().map(|choice| {
+            PublicOidcProvider {
+                id: choice.binding_id,
+                name: choice.provider_name,
+                source: "auth_center".to_string(),
+            }
+        }));
+        oidc_providers.sort_by(|left, right| {
+            left.name
+                .cmp(&right.name)
+                .then_with(|| left.source.cmp(&right.source))
+                .then_with(|| left.id.cmp(&right.id))
+        });
+    }
     Ok(Json(AuthStatus {
         needs_setup: count == 0,
         registration_open: count == 0
@@ -772,6 +801,7 @@ pub(crate) fn issue_tokens(
         token_type: "Bearer",
         expires_in: state.jwt_expiration_hours() * 3600,
         user: account.into(),
+        redirect_after: None,
     })
 }
 

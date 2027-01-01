@@ -619,6 +619,9 @@ mod tests {
             "console_role_mappings",
             "console_oidc_states",
             "console_oidc_codes",
+            "console_auth_center_states",
+            "console_auth_center_identities",
+            "console_auth_center_codes",
             "users",
             "login_history",
         ] {

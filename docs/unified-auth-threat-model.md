@@ -110,6 +110,47 @@ Trust assumptions:
   database without live secrets is refused rather than generating a broken
   portal silently.
 
+## 3.6 Console Auth Center integration (opt-in)
+
+When `PINGWAF_CONSOLE_AUTH_CENTER_ENABLED=true`, Console can complete login
+through the auth-center OIDC Provider facade on the existing
+`/api/v1/auth/oidc/{id}/start|callback|exchange` routes. The server resolves the
+id against both the legacy console provider table and auth-center console
+bindings; a UUID present in both is rejected rather than treated as legacy, and
+the legacy path is unchanged. Unknown external identities are rejected (no
+auto-provisioning, no email merge) and upstream claims never change Console
+roles; only an administrator-created account explicitly linked to the external
+identity can sign in. Link flows record the initiating administrator and their
+token version, and the callback revalidates that the administrator still
+exists, is enabled, remains an admin and still has the same token version,
+along with the target user, binding and identity uniqueness; links, rejected
+links and unlinks emit structured audit events without secrets.
+
+Auth Center console login states are Console-owned security state: the PKCE
+verifier is encrypted at rest with the existing `PINGWAF_SECRET_KEY` secretbox
+and a state-bound AAD (missing key or decryption failure fails closed with no
+plaintext fallback; the ciphertext is deleted with the state row on
+consumption/expiry), the post-login redirect is kept server-side and returned
+by the exchange endpoint instead of trusting a callback URL `next`, state/code
+rows are consumed atomically and cleaned up on expiry (identity mappings are
+never TTL-cleaned), and the per-flow state cookie is independent of the legacy
+Console cookie, rejects duplicate names and is limited to 5 active flows per
+browser. In-process token/JWKS calls are restricted to the explicit loopback
+`PINGWAF_AUTH_CENTER_ADDR` (no DNS, no user-provided URL, no proxies or
+redirects) while ID tokens are validated against the public auth-center issuer.
+Console Auth Center login/link states bind the settings, provider and binding
+`config_version` values from start time, and the one-time Console code binds the
+versions current after token exchange; callbacks and code exchange reject and
+consume stale state/code (disable/re-enable bumps versions, so old rows cannot
+be revived), and administrator linking rejects an ID token whose issuer differs
+from the current Auth Center metadata issuer. OIDC-only Console policy changes
+and changes that can invalidate the last valid administrator authentication
+path (Auth Center settings/provider/binding, legacy provider, identity
+link/unlink, user disable/demotion) share one PostgreSQL
+advisory transaction lock and re-check the invariant before commit, keeping the
+local break-glass administrator mandatory. Console logout still clears only
+local Console tokens and does not end the auth-center or upstream IdP session.
+
 ## 4. Residual risks and operational limits
 
 - **Reverse proxy trust is a deployment responsibility.** If the proxy passes

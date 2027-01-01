@@ -8,8 +8,23 @@ import { authApi } from '@/api/auth'
 import { localizedErrorMessage } from '@/lib/errorMessages'
 import { useAuthStore } from '@/stores/authStore'
 
+function hasControlChar(raw: string): boolean {
+  for (const ch of raw) {
+    const code = ch.charCodeAt(0)
+    if (code < 0x20 || code === 0x7f) return true
+  }
+  return false
+}
+
 function safeNext(raw: string | null): string {
-  if (!raw || !raw.startsWith('/') || raw.startsWith('//') || raw.startsWith('/login')) {
+  if (
+    !raw ||
+    !raw.startsWith('/') ||
+    raw.startsWith('//') ||
+    raw.startsWith('/login') ||
+    raw.includes('\\') ||
+    hasControlChar(raw)
+  ) {
     return '/dashboard'
   }
   return raw
@@ -42,7 +57,13 @@ export function OidcCallbackPage() {
       .then((data) => {
         login(data.access_token, data.user, data.refresh_token)
         queryClient.clear()
-        navigate(next, { replace: true })
+        // Auth Center flows return the server-validated target and never
+        // trust a `next` query parameter from the callback URL; legacy
+        // Console OIDC flows keep the existing `next` behavior.
+        const target = data.redirect_after
+          ? safeNext(data.redirect_after)
+          : next
+        navigate(target, { replace: true })
       })
       .catch((err) => {
         setError(localizedErrorMessage(err) || t('auth.oidcCallbackFailed'))

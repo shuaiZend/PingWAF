@@ -12,8 +12,9 @@ use axum::routing::{get, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    TransactionTrait,
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -185,11 +186,18 @@ async fn update(
     Json(payload): Json<UpdateUserRequest>,
 ) -> Result<Json<UserResponse>, ApiError> {
     let id = parse_uuid(&user_id, "user id")?;
-    let account = user::Entity::find_by_id(id)
-        .one(&state.db)
+    let txn = state.db.begin().await?;
+    crate::api::console_auth::lock_console_oidc_policy_guard(&txn).await?;
+    let account = match user::Entity::find_by_id(id)
+        .lock_exclusive()
+        .one(&txn)
         .await?
-        .filter(|row| row.role != role::SYSTEM)
-        .ok_or_else(|| ApiError::NotFound(format!("user {id} not found")))?;
+    {
+        Some(row) if row.role != role::SYSTEM => row,
+        _ => {
+            return Err(ApiError::NotFound(format!("user {id} not found")));
+        },
+    };
 
     // Self-service profile changes go through `/auth/me`; role and status
     // changes on the caller's own account could lock the operator out.
@@ -233,7 +241,7 @@ async fn update(
         let taken = user::Entity::find()
             .filter(user::Column::Email.eq(email.clone()))
             .filter(user::Column::Id.ne(id))
-            .one(&state.db)
+            .one(&txn)
             .await?;
         if taken.is_some() {
             return Err(ApiError::Conflict(format!(
@@ -258,7 +266,7 @@ async fn update(
                     .into(),
             ));
         }
-        if crate::api::console_auth::break_glass_exists(&state, Some(id))
+        if crate::api::console_auth::break_glass_exists_with(&txn, Some(id))
             .await?
         {
             return Err(ApiError::Conflict(
@@ -267,14 +275,14 @@ async fn update(
         }
     }
     if clearing_break_glass || (disabling && account.break_glass) {
-        let settings = crate::api::console_auth::load_settings(&state).await?;
-        let oidc_only = !settings.password_enabled
-            && !settings.passkey_enabled
-            && settings.oidc_enabled;
+        let oidc_only =
+            crate::api::console_auth::oidc_only_active_with(&txn).await?;
         if oidc_only {
-            let other =
-                crate::api::console_auth::break_glass_exists(&state, Some(id))
-                    .await?;
+            let other = crate::api::console_auth::break_glass_exists_with(
+                &txn,
+                Some(id),
+            )
+            .await?;
             if !other {
                 return Err(ApiError::BadRequest(
                     "OIDC-only login needs a break-glass administrator".into(),
@@ -292,16 +300,17 @@ async fn update(
         && ((new_role.is_some() && new_role.as_deref() != Some(role::ADMIN))
             || disabling);
     if loses_admin {
-        ensure_other_enabled_admin(&state, id).await?;
+        ensure_other_enabled_admin_with(&txn, id).await?;
     }
     if account.break_glass && (disabling || new_role.is_some()) {
-        let settings = crate::api::console_auth::load_settings(&state).await?;
-        let oidc_only = !settings.password_enabled
-            && !settings.passkey_enabled
-            && settings.oidc_enabled;
+        let oidc_only =
+            crate::api::console_auth::oidc_only_active_with(&txn).await?;
         if oidc_only
-            && !crate::api::console_auth::break_glass_exists(&state, Some(id))
-                .await?
+            && !crate::api::console_auth::break_glass_exists_with(
+                &txn,
+                Some(id),
+            )
+            .await?
         {
             return Err(ApiError::BadRequest(
                 "OIDC-only login needs a break-glass administrator".into(),
@@ -344,20 +353,22 @@ async fn update(
     }
     active.updated_at = Set(Utc::now());
 
-    let updated = active.update(&state.db).await?;
+    let updated = active.update(&txn).await?;
+    crate::api::console_auth::enforce_oidc_only_invariant(&state, &txn).await?;
+    txn.commit().await?;
     Ok(Json(UserResponse::from(updated)))
 }
 
 /// Fails with `400` when `except` is the only enabled administrator left.
-async fn ensure_other_enabled_admin(
-    state: &AppState,
+async fn ensure_other_enabled_admin_with<C: ConnectionTrait>(
+    conn: &C,
     except: Uuid,
 ) -> Result<(), ApiError> {
     let count = user::Entity::find()
         .filter(user::Column::Role.eq(role::ADMIN))
         .filter(user::Column::Disabled.eq(false))
         .filter(user::Column::Id.ne(except))
-        .count(&state.db)
+        .count(conn)
         .await?;
     if count == 0 {
         return Err(ApiError::BadRequest(

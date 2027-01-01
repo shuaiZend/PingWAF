@@ -41,6 +41,26 @@ const FLOW_TTL_SECONDS: i64 = 600;
 const CODE_TTL_SECONDS: i64 = 120;
 const MAX_CREDENTIAL_USERNAME_BYTES: usize = 256;
 const MAX_CREDENTIAL_PASSWORD_BYTES: usize = 1024;
+const MAX_LOG_FIELD_CHARS: usize = 256;
+
+/// Bounds and neutralises untrusted text before it enters structured logs.
+/// Upstream query parameters and provider errors must not inject control
+/// characters or unbounded data into log lines.
+fn sanitize_log_value(raw: &str) -> String {
+    let mut sanitized = String::new();
+    for (index, ch) in raw.chars().enumerate() {
+        if index >= MAX_LOG_FIELD_CHARS {
+            sanitized.push_str("...");
+            break;
+        }
+        if ch.is_control() || ch == '\u{2028}' || ch == '\u{2029}' {
+            sanitized.push('?');
+        } else {
+            sanitized.push(ch);
+        }
+    }
+    sanitized
+}
 
 /// Router served on the center's loopback listener.
 pub fn oauth_router() -> Router<AppState> {
@@ -327,7 +347,7 @@ fn redirect_uri_transport_ok(url: &url::Url) -> bool {
         "https" => url.host_str().is_some(),
         "http" => url
             .host_str()
-            .is_some_and(crate::auth_center::settings::is_loopback_host),
+            .is_some_and(crate::net_policy::is_loopback_host),
         _ => false,
     }
 }
@@ -364,9 +384,12 @@ fn validate_site_redirect_uri(
     https_enabled: bool,
     redirect_uri: &str,
 ) -> Result<(), String> {
+    if crate::auth::oidc_http::raw_url_has_whitespace_or_control(redirect_uri) {
+        return Err("Site redirect_uri is invalid".to_string());
+    }
     let parsed = url::Url::parse(redirect_uri)
         .map_err(|_| "Site redirect_uri is invalid".to_string())?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
+    if crate::auth::oidc_http::url_has_userinfo(redirect_uri, &parsed) {
         return Err(
             "Site redirect_uri must not contain credentials".to_string()
         );
@@ -381,10 +404,17 @@ fn validate_site_redirect_uri(
         );
     }
     if !configured_redirect_url.is_empty() {
+        if crate::auth::oidc_http::raw_url_has_whitespace_or_control(
+            configured_redirect_url,
+        ) {
+            return Err("Site redirect_url is invalid".to_string());
+        }
         let configured = url::Url::parse(configured_redirect_url)
             .map_err(|_| "Site redirect_url is invalid".to_string())?;
-        if !configured.username().is_empty() || configured.password().is_some()
-        {
+        if crate::auth::oidc_http::url_has_userinfo(
+            configured_redirect_url,
+            &configured,
+        ) {
             return Err(
                 "Site redirect_url must not contain credentials".to_string()
             );
@@ -455,6 +485,12 @@ async fn validate_consumer_redirect<C: ConnectionTrait>(
     binding: &auth_provider_binding::Model,
     redirect_uri: &str,
 ) -> Result<(), Response> {
+    if crate::auth::oidc_http::raw_url_has_whitespace_or_control(redirect_uri) {
+        return Err(text_response(
+            StatusCode::BAD_REQUEST,
+            "Invalid redirect_uri",
+        ));
+    }
     let parsed = url::Url::parse(redirect_uri).map_err(|_| {
         text_response(StatusCode::BAD_REQUEST, "Invalid redirect_uri")
     })?;
@@ -464,7 +500,7 @@ async fn validate_consumer_redirect<C: ConnectionTrait>(
             "Invalid redirect_uri scheme",
         ));
     }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
+    if crate::auth::oidc_http::url_has_userinfo(redirect_uri, &parsed) {
         return Err(text_response(
             StatusCode::BAD_REQUEST,
             "redirect_uri must not contain credentials",
@@ -876,7 +912,8 @@ async fn authorize(
     {
         Ok(start) => start,
         Err(err) => {
-            tracing::warn!(error = %err, "unified authentication platform provider login start failed");
+            let error = sanitize_log_value(&err);
+            tracing::warn!(%error, "unified authentication platform provider login start failed");
             return text_response(
                 StatusCode::BAD_GATEWAY,
                 "Identity provider login failed",
@@ -960,6 +997,7 @@ async fn callback_inner(
     query: CallbackQuery,
 ) -> Response {
     if let Some(error) = query.error {
+        let error = sanitize_log_value(&error);
         tracing::warn!(%error, "unified authentication platform upstream provider returned error");
         return text_response(
             StatusCode::BAD_REQUEST,
@@ -1145,15 +1183,24 @@ async fn callback_inner(
     {
         Ok(identity) => identity,
         Err(err) => {
-            tracing::warn!(error = %err, "unified authentication platform provider login failed");
+            let error = sanitize_log_value(&err);
+            tracing::warn!(%error, "unified authentication platform provider login failed");
             return text_response(
                 StatusCode::BAD_GATEWAY,
                 "Identity provider login failed",
             );
         },
     };
-    finish_login_flow(state, &binding, &provider, &normalized, &row, identity)
-        .await
+    finish_login_flow(
+        state,
+        &binding,
+        &provider,
+        &normalized,
+        &row,
+        identity,
+        false,
+    )
+    .await
 }
 
 fn login_state_invalid() -> Response {
@@ -1171,6 +1218,7 @@ async fn finish_login_flow(
     normalized: &Value,
     flow: &auth_center_flow::Model,
     identity: ExternalIdentity,
+    credential_form: bool,
 ) -> Response {
     let scopes: HashSet<String> =
         flow.scope.split_whitespace().map(str::to_string).collect();
@@ -1338,6 +1386,12 @@ async fn finish_login_flow(
         if !current_flow.downstream_state.is_empty() {
             pairs.append_pair("state", &current_flow.downstream_state);
         }
+    }
+    if credential_form {
+        return html_response(
+            StatusCode::OK,
+            render_callback_bridge(redirect.as_str()),
+        );
     }
     let mut response = Redirect::to(redirect.as_str()).into_response();
     apply_no_store_headers(&mut response);
@@ -1530,17 +1584,20 @@ fn same_center_origin(
     let origin = headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-    let Ok(origin_url) = url::Url::parse(origin.trim()) else {
+        .unwrap_or_default()
+        .trim();
+    if crate::auth::oidc_http::raw_url_has_whitespace_or_control(origin) {
+        return false;
+    }
+    let Ok(origin_url) = url::Url::parse(origin) else {
         return false;
     };
-    let Ok(expected) =
-        url::Url::parse(settings.public_url.trim_end_matches('/'))
-    else {
+    let expected_raw = settings.public_url.trim_end_matches('/');
+    let Ok(expected) = url::Url::parse(expected_raw) else {
         return false;
     };
-    if !origin_url.username().is_empty()
-        || origin_url.password().is_some()
+    if crate::auth::oidc_http::url_has_userinfo(origin, &origin_url)
+        || crate::auth::oidc_http::url_has_userinfo(expected_raw, &expected)
         || origin_url.query().is_some()
         || origin_url.fragment().is_some()
         || (origin_url.path() != "/" && !origin_url.path().is_empty())
@@ -1583,10 +1640,43 @@ fn html_response(status: StatusCode, body: String) -> Response {
     response
 }
 
+fn render_consumer_context(
+    binding: &auth_provider_binding::Model,
+    redirect_uri: &str,
+) -> String {
+    let application = match binding.consumer_kind.as_str() {
+        "console" => "PingWAF Console",
+        "portal" => "PingWAF Portal",
+        "site" => "PingWAF Site",
+        _ => "PingWAF",
+    };
+    match url::Url::parse(redirect_uri)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+    {
+        Some(host) => format!("{application} ({host})"),
+        None => application.to_string(),
+    }
+}
+
+/// Bridges a successful credential-form POST (a same-origin form submission)
+/// to the cross-origin consumer callback. Under a strict `form-action 'self'`
+/// CSP a form POST that directly answers 303 to another origin is blocked by
+/// Chromium because the redirect belongs to the form submission navigation;
+/// this same-origin HTML page continues with a normal meta-refresh navigation
+/// that is not governed by form-action.
+fn render_callback_bridge(target: &str) -> String {
+    let escaped = html_escape(target);
+    format!(
+        r#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><meta http-equiv="refresh" content="0;url={escaped}"><title>Continue sign-in</title></head><body><p>Continuing sign-in…</p><p><a href="{escaped}">Continue</a></p></body></html>"#
+    )
+}
+
 fn render_login_page(
     provider: &auth_provider::Model,
     flow_token: &str,
     error: &str,
+    consumer_context: &str,
 ) -> String {
     let alert = if error.is_empty() {
         String::new()
@@ -1597,16 +1687,17 @@ fn render_login_page(
         )
     };
     format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PingWAF Sign in</title>
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="origin"><title>PingWAF Sign in</title>
 <style>body{{font-family:system-ui,sans-serif;background:#f6f7f9;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0}}.card{{background:#fff;padding:2rem;border-radius:12px;box-shadow:0 8px 30px rgba(0,0,0,.08);width:min(92vw,380px)}}h1{{margin:0 0 .5rem;font-size:1.5rem}}.muted{{color:#667}}label{{display:block;margin:.8rem 0;font-size:.9rem}}input{{display:block;width:100%;box-sizing:border-box;padding:.55rem;margin-top:.25rem;border:1px solid #ccd;border-radius:6px}}button{{width:100%;padding:.65rem;margin-top:.6rem;border:0;border-radius:6px;background:#f05a28;color:#fff;font-weight:600;cursor:pointer}}.alert{{background:#fee;color:#a00;padding:.6rem;border-radius:6px;margin:.8rem 0}}</style></head>
-<body><main class="card"><h1>Sign in</h1><p class="muted">{}</p>{alert}<form method="post" action="/auth-center/login">
+<body><main class="card"><h1>Sign in</h1><p class="muted">{consumer}</p><p class="muted">{provider}</p>{alert}<form method="post" action="/auth-center/login">
 <input type="hidden" name="flow" value="{flow}">
 <input type="hidden" name="csrf_token" value="{flow}">
 <label>Username<input name="username" type="text" autocomplete="username" required></label>
 <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
 <button type="submit">Sign in</button>
 </form></main></body></html>"#,
-        html_escape(&provider.name),
+        consumer = html_escape(consumer_context),
+        provider = html_escape(&provider.name),
         alert = alert,
         flow = html_escape(flow_token)
     )
@@ -1636,7 +1727,9 @@ async fn login_page(
             Ok(loaded) => loaded,
             Err(response) => return response,
         };
-    let html = render_login_page(&loaded.provider, flow_token, "");
+    let context =
+        render_consumer_context(&loaded.binding, &loaded.flow.redirect_uri);
+    let html = render_login_page(&loaded.provider, flow_token, "", &context);
     html_response(StatusCode::OK, html)
 }
 
@@ -1668,6 +1761,8 @@ async fn login_submit(
             Ok(loaded) => loaded,
             Err(response) => return response,
         };
+    let context =
+        render_consumer_context(&loaded.binding, &loaded.flow.redirect_uri);
     let username = form.username.trim();
     if username.is_empty()
         || form.password.is_empty()
@@ -1680,6 +1775,7 @@ async fn login_submit(
                 &loaded.provider,
                 flow_token,
                 "Invalid username or password",
+                &context,
             ),
         );
     }
@@ -1707,12 +1803,14 @@ async fn login_submit(
                     &loaded.provider,
                     flow_token,
                     "Invalid username or password",
+                    &context,
                 ),
             );
         },
         Err(CredentialAuthError::Unavailable(err)) => {
+            let error = sanitize_log_value(&err);
             tracing::warn!(
-                error = %err,
+                %error,
                 binding_id = %loaded.binding.id,
                 "unified authentication platform credential provider unavailable"
             );
@@ -1752,6 +1850,7 @@ async fn login_submit(
         &loaded.normalized,
         &loaded.flow,
         identity,
+        true,
     )
     .await;
     clear_state_cookie(response, &settings, flow_token)
@@ -2262,6 +2361,8 @@ mod tests {
             "http://app.example.com/oauth2/callback",
             "https://app.example.com/oauth2/callback?next=https://evil.test",
             "https://app.example.com.evil.test/oauth2/callback",
+            "https://@app.example.com/oauth2/callback",
+            "https://app.example.com/oauth2/callback\n",
         ] {
             assert!(
                 validate(rejected).is_err(),
@@ -2359,6 +2460,62 @@ mod tests {
             "http://app.example.com/callback",
         )
         .is_err());
+        assert!(validate_site_redirect_uri(
+            "app.example.com",
+            &[],
+            "https://@app.example.com/oauth2/callback",
+            "/ignored",
+            true,
+            "https://@app.example.com/oauth2/callback",
+        )
+        .is_err());
+        assert!(validate_site_redirect_uri(
+            "app.example.com",
+            &[],
+            configured,
+            "/ignored",
+            true,
+            "https://@app.example.com/oauth2/callback",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn center_origin_rejects_userinfo() {
+        let settings = auth_center_setting::Model {
+            id: 1,
+            enabled: true,
+            public_url: "https://auth.example.com".to_string(),
+            master_secret: String::new(),
+            private_key_der_b64: String::new(),
+            jwk_x: String::new(),
+            jwk_y: String::new(),
+            kid: String::new(),
+            config_version: 1,
+            updated_at: Utc::now(),
+        };
+        let origin = |value: &str| {
+            HeaderMap::from_iter([(
+                header::ORIGIN,
+                HeaderValue::from_str(value).unwrap(),
+            )])
+        };
+        assert!(same_center_origin(
+            &origin("https://auth.example.com"),
+            &settings
+        ));
+        assert!(!same_center_origin(
+            &origin("https://@auth.example.com"),
+            &settings
+        ));
+        assert!(!same_center_origin(
+            &origin("https://user@auth.example.com"),
+            &settings
+        ));
+        assert!(!same_center_origin(
+            &origin("https://evil.example.com"),
+            &settings
+        ));
     }
 
     #[test]
@@ -2371,5 +2528,78 @@ mod tests {
             parse_basic_auth(&headers),
             Some(("client".to_string(), "s3cret".to_string()))
         );
+    }
+    #[test]
+    fn login_page_consumer_context_is_escaped() {
+        let response = html_response(StatusCode::OK, "<html></html>".into());
+        assert_eq!(
+            response
+                .headers()
+                .get("referrer-policy")
+                .and_then(|value| value.to_str().ok()),
+            Some("no-referrer")
+        );
+        let csp = response
+            .headers()
+            .get("content-security-policy")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        assert!(
+            csp.contains("form-action 'self';"),
+            "login HTML must keep form-action restricted to self: {csp}"
+        );
+        assert!(
+            !csp.contains("console.example.com"),
+            "consumer callback origins must not be added to form-action: {csp}"
+        );
+        let binding = auth_provider_binding::Model {
+            id: uuid::Uuid::new_v4(),
+            provider_id: uuid::Uuid::new_v4(),
+            consumer_kind: "console".into(),
+            consumer_id: None,
+            enabled: true,
+            config: json!({}),
+            config_version: 1,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let context = render_consumer_context(
+            &binding,
+            "https://console.example.com/api/v1/auth/oidc/x/callback",
+        );
+        assert_eq!(context, "PingWAF Console (console.example.com)");
+        let provider = auth_provider::Model {
+            id: uuid::Uuid::new_v4(),
+            name: "Dex <script>".into(),
+            kind: "oidc".into(),
+            enabled: true,
+            config: json!({}),
+            config_version: 1,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let html = render_login_page(&provider, "flow-token", "", "<unsafe>");
+        assert!(html.contains("&lt;unsafe&gt;"));
+        assert!(html.contains("Dex &lt;script&gt;"));
+        assert!(!html.contains("<unsafe>"));
+        assert!(html.contains("action=\"/auth-center/login\""));
+        assert!(html.contains("<meta name=\"referrer\" content=\"origin\">"));
+        let bridge =
+            render_callback_bridge("https://console.example.com/cb?a=1&b=2");
+        assert!(bridge.contains("http-equiv=\"refresh\""));
+        assert!(bridge.contains(
+            "content=\"0;url=https://console.example.com/cb?a=1&amp;b=2\""
+        ));
+        assert!(bridge.contains("name=\"referrer\" content=\"no-referrer\""));
+    }
+
+    #[test]
+    fn untrusted_log_values_are_sanitized_and_bounded() {
+        assert_eq!(sanitize_log_value("invalid_client"), "invalid_client");
+        assert_eq!(sanitize_log_value("bad\nvalue\r\t"), "bad?value??");
+        let long = "x".repeat(MAX_LOG_FIELD_CHARS + 32);
+        let sanitized = sanitize_log_value(&long);
+        assert_eq!(sanitized.chars().count(), MAX_LOG_FIELD_CHARS + 3);
+        assert!(sanitized.ends_with("..."));
     }
 }

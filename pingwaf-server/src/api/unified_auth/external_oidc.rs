@@ -16,9 +16,7 @@ use crate::api::state::AppState;
 use crate::auth::oidc::{self, OidcClientConfig};
 use crate::models::{oidc_provider, visitor_auth_state};
 
-use super::settings::{
-    is_loopback_host, load_enabled_settings, PortalSettings,
-};
+use super::settings::{load_enabled_settings, PortalSettings};
 use super::web::{
     cookie_value, create_session_cookie, external_state_cookie,
     external_state_cookie_name, safe_next, text_response, PortalSession,
@@ -43,7 +41,7 @@ fn is_loopback_http_url(raw: &str) -> bool {
         .ok()
         .filter(|url| url.scheme() == "http")
         .and_then(|url| url.host_str().map(str::to_string))
-        .is_some_and(|host| is_loopback_host(&host))
+        .is_some_and(|host| crate::net_policy::is_loopback_host(&host))
 }
 
 fn external_provider_client_config(

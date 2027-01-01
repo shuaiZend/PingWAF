@@ -202,10 +202,17 @@ fn expected_redirect_uri(
     redirect_path: &str,
 ) -> Result<String, String> {
     if !configured_redirect_url.is_empty() {
+        if crate::auth::oidc_http::raw_url_has_whitespace_or_control(
+            configured_redirect_url,
+        ) {
+            return Err("Site redirect_url is invalid".to_string());
+        }
         let configured = url::Url::parse(configured_redirect_url)
             .map_err(|_| "Site redirect_url is invalid".to_string())?;
-        if !configured.username().is_empty() || configured.password().is_some()
-        {
+        if crate::auth::oidc_http::url_has_userinfo(
+            configured_redirect_url,
+            &configured,
+        ) {
             return Err(
                 "Site redirect_url must not contain credentials".to_string()
             );
@@ -264,6 +271,14 @@ async fn resolve_authorize_target(
     let scopes = parse_requested_scopes(&query.scope).map_err(|err| {
         text_response(StatusCode::BAD_REQUEST, &err.to_string())
     })?;
+    if crate::auth::oidc_http::raw_url_has_whitespace_or_control(
+        &query.redirect_uri,
+    ) {
+        return Err(text_response(
+            StatusCode::BAD_REQUEST,
+            "Invalid redirect_uri",
+        ));
+    }
     let parsed = match url::Url::parse(&query.redirect_uri) {
         Ok(url) => url,
         Err(_) => {
@@ -279,7 +294,7 @@ async fn resolve_authorize_target(
             "Invalid redirect_uri scheme",
         ));
     }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
+    if crate::auth::oidc_http::url_has_userinfo(&query.redirect_uri, &parsed) {
         return Err(text_response(
             StatusCode::BAD_REQUEST,
             "redirect_uri must not contain credentials",
@@ -601,6 +616,20 @@ mod tests {
         assert_ne!("https://app1.example.com/oauth2/callback?x=1", expected);
         assert!(expected_redirect_uri(
             "https://u:p@app1.example.com/cb",
+            "https",
+            "app1.example.com",
+            "/cb",
+        )
+        .is_err());
+        assert!(expected_redirect_uri(
+            "https://@app1.example.com/cb",
+            "https",
+            "app1.example.com",
+            "/cb",
+        )
+        .is_err());
+        assert!(expected_redirect_uri(
+            "https://app1.example.com/cb\n",
             "https",
             "app1.example.com",
             "/cb",

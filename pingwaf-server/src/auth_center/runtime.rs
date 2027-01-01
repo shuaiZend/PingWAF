@@ -39,12 +39,23 @@ fn parse_center_socket(raw: &str) -> Result<SocketAddr, String> {
             "invalid unified authentication platform address '{raw}': {err}"
         )
     })?;
+    if socket.port() == 0 {
+        return Err(format!(
+            "unified authentication platform address must use a non-zero port, got {socket}"
+        ));
+    }
     if !socket.ip().is_loopback() {
         return Err(format!(
             "unified authentication platform address must be loopback, got {socket}"
         ));
     }
     Ok(socket)
+}
+
+/// Strict loopback socket used by in-process consumers. Rejects DNS names,
+/// non-loopback IPs and port 0.
+pub fn center_loopback_socket() -> Result<SocketAddr, String> {
+    parse_center_socket(&center_upstream())
 }
 
 const FLOW_CLEANUP_INTERVAL: StdDuration = StdDuration::from_secs(60);
@@ -312,6 +323,16 @@ pub fn normalize_subject(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn center_socket_requires_explicit_loopback_ip_and_nonzero_port() {
+        assert!(parse_center_socket("127.0.0.1:9082").is_ok());
+        assert!(parse_center_socket("[::1]:9082").is_ok());
+        assert!(parse_center_socket("localhost:9082").is_err());
+        assert!(parse_center_socket("192.168.1.2:9082").is_err());
+        assert!(parse_center_socket("127.0.0.1:0").is_err());
+        assert!(parse_center_socket("https://127.0.0.1:9082").is_err());
+    }
 
     #[test]
     fn client_ids_round_trip_and_reject_malformed_shapes() {

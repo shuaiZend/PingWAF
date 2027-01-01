@@ -289,6 +289,11 @@ pub struct ServerConfig {
     /// the redirect target. When unset, `passkey_origin` is used as a fallback.
     #[serde(default)]
     pub public_url: Option<String>,
+    /// Enables Console login through the unified authentication platform's
+    /// OIDC Provider facade. Disabled by default so upgrading changes nothing
+    /// until an operator opts in; turning it off is the rollback switch.
+    #[serde(default)]
+    pub console_auth_center_enabled: bool,
 }
 
 impl Default for ServerConfig {
@@ -325,6 +330,7 @@ impl Default for ServerConfig {
             tls_sans: default_tls_sans(),
             public_host: None,
             public_url: None,
+            console_auth_center_enabled: false,
         }
     }
 }
@@ -378,6 +384,10 @@ impl ServerConfig {
         }
         if let Ok(value) = std::env::var("PINGWAF_PUBLIC_URL") {
             config.public_url = non_empty_env(&value);
+        }
+        if let Ok(value) = std::env::var("PINGWAF_CONSOLE_AUTH_CENTER_ENABLED")
+        {
+            config.console_auth_center_enabled = parse_bool(&value);
         }
         if let Ok(value) = std::env::var("PINGWAF_JWT_SECRET") {
             config.jwt_secret = value;

@@ -162,7 +162,10 @@ control.**
       invalidates all sessions).
 - [ ] Set `PINGWAF_SECRET_KEY` to 32 random bytes (`openssl rand -hex 32`). It
       encrypts notification-channel secrets (SMTP passwords, robot webhook
-      keys), the AI provider API key and backup-target credentials at rest.
+      keys), the AI provider API key and backup-target credentials at rest, and
+      seals auth-center secrets and Console Auth Center login-state PKCE
+      verifiers (AES-256-GCM; missing key or decryption failure fails closed,
+      never plaintext fallback).
       **Without it those fields are stored in clear text** — only a warning is
       logged. Back the key up separately from the database: there is no online
       rotation yet, because sealed values carry no key id. Before switching the
@@ -170,7 +173,9 @@ control.**
       channel secret, AI API key and backup-target credential. Saving a channel
       without re-entering its secret overwrites the old ciphertext with an empty
       value, and backup targets with unreadable credentials make backup creation
-      fail.
+      fail. Console Auth Center in-flight login states also fail closed after a
+      key change; users just restart login (states expire within 10 minutes and
+      are deleted with their encrypted PKCE verifier on consumption/expiry).
 - [ ] Keep the file that holds the DSN, `PINGWAF_SECRET_KEY`, the JWT secret and
       the admin password readable only by the service account: `chmod 600 .env`,
       never commit it, and prefer a secret manager (systemd credentials,

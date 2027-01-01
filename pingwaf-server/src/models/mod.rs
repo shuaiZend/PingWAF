@@ -89,6 +89,9 @@ pub use config_backup_targets as config_backup_target;
 pub use config_backups as config_backup;
 pub use config_versions as config_version;
 pub use console_auth::{
+    console_auth_center_codes as console_auth_center_code,
+    console_auth_center_identities as console_auth_center_identity,
+    console_auth_center_states as console_auth_center_state,
     console_auth_settings as console_auth_setting,
     console_oidc_codes as console_oidc_code,
     console_oidc_providers as console_oidc_provider,

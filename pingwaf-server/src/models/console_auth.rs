@@ -162,6 +162,91 @@ pub mod console_oidc_codes {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
+/// `console_auth_center_states` — Console Auth Center login handshake state.
+/// `pkce_verifier` is sealed with the existing secretbox (never plaintext);
+/// link flows carry the initiating administrator and their token version.
+pub mod console_auth_center_states {
+    use super::*;
+
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+    #[sea_orm(table_name = "console_auth_center_states")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub state_hash: String,
+        pub binding_id: Uuid,
+        pub settings_config_version: i64,
+        pub provider_config_version: i64,
+        pub binding_config_version: i64,
+        pub nonce: String,
+        pub pkce_verifier: String,
+        pub redirect_after: String,
+        pub link_user_id: Option<Uuid>,
+        pub initiator_admin_user_id: Option<Uuid>,
+        pub initiator_token_version: Option<i64>,
+        pub created_at: DateTimeUtc,
+        pub expires_at: DateTimeUtc,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+/// `console_auth_center_identities` — explicit local-user to Auth Center
+/// identity links. Never removed by TTL cleanup.
+pub mod console_auth_center_identities {
+    use super::*;
+
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+    #[sea_orm(table_name = "console_auth_center_identities")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub id: Uuid,
+        pub user_id: Uuid,
+        pub binding_id: Uuid,
+        pub issuer: String,
+        pub subject: String,
+        pub email_at_link: Option<String>,
+        pub created_at: DateTimeUtc,
+        pub last_login_at: Option<DateTimeUtc>,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+/// `console_auth_center_codes` — one-time Console code exchanged by the SPA
+/// for dashboard tokens; `redirect_after` stays server-side.
+pub mod console_auth_center_codes {
+    use super::*;
+
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+    #[sea_orm(table_name = "console_auth_center_codes")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub code_hash: String,
+        pub user_id: Uuid,
+        pub binding_id: Uuid,
+        pub identity_id: Uuid,
+        pub settings_config_version: i64,
+        pub provider_config_version: i64,
+        pub binding_config_version: i64,
+        pub token_version: i64,
+        pub redirect_after: String,
+        pub created_at: DateTimeUtc,
+        pub expires_at: DateTimeUtc,
+        pub used_at: Option<DateTimeUtc>,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
 /// Operators accepted by a role mapping.
 pub mod role_mapping_operator {
     pub const EQ: &str = "eq";

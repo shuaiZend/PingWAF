@@ -39,7 +39,8 @@ use pingwaf_server::models::{
 };
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, Database,
-    DatabaseConnection, EntityTrait, QueryFilter, Set, TransactionTrait,
+    DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, Set,
+    TransactionTrait,
 };
 use sea_orm_migration::MigratorTrait;
 use serde_json::{json, Value};
@@ -175,6 +176,31 @@ async fn management_request(
         .method(method)
         .uri(format!("/api/v1{path}"))
         .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    let request = match body {
+        Some(body) => builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap(),
+        None => builder.body(axum::body::Body::empty()).unwrap(),
+    };
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, headers, bytes.to_vec())
+}
+
+async fn anonymous_management_request(
+    app: &Router,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let builder = Request::builder()
+        .method(method)
+        .uri(format!("/api/v1{path}"));
     let request = match body {
         Some(body) => builder
             .header(header::CONTENT_TYPE, "application/json")
@@ -370,6 +396,37 @@ async fn oidc_facade_login_round_trip_and_negative_cases() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    for spoofed_redirect in [
+        format!(
+            "https://@console.test/api/v1/auth/oidc/{}/callback",
+            binding.id
+        ),
+        format!(
+            "https://user:pass@console.test/api/v1/auth/oidc/{}/callback",
+            binding.id
+        ),
+        format!(
+            "https://console.test/api/v1/auth/oidc/{}/callback\n",
+            binding.id
+        ),
+    ] {
+        let encoded_spoofed = urlencoding::encode(&spoofed_redirect);
+        let (status, _, _) = request(
+            &app,
+            Method::GET,
+            &format!(
+                "/auth-center/oauth2/authorize?response_type=code&client_id={client_id}&redirect_uri={encoded_spoofed}&scope=openid%20email%20profile&state=s1&nonce=n1&code_challenge={challenge}&code_challenge_method=S256"
+            ),
+            vec![],
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "spoofed redirect_uri must be rejected: {spoofed_redirect}"
+        );
+    }
 
     // Authorize redirects to the upstream stub with its own state/nonce.
     let (status, headers, body) = request(
@@ -967,6 +1024,305 @@ async fn oidc_facade_login_round_trip_and_negative_cases() {
         .query_pairs()
         .any(|(key, value)| key == "code" && !value.is_empty()));
 
+    // B-08: two site bindings stay isolated: each client_id/secret and
+    // redirect_uri configuration is scoped to its own site, a code issued for
+    // one site cannot be exchanged by another site's client, and deleting one
+    // site leaves the other site's binding untouched.
+    let site2_row = site::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        user_id: Set(site_user.id),
+        name: Set("Auth center isolation site two".to_string()),
+        domain: Set("other.example.com".to_string()),
+        alternate_domains: Set(Vec::new()),
+        target_tags: Set(Vec::new()),
+        status: Set("active".to_string()),
+        plan: Set("free".to_string()),
+        cache_quota_mb: Set(1024),
+        cache_max_file_size_mb: Set(None),
+        cache_type_limits_mb: Set(None),
+        cache_type_policy: Set(None),
+        image_optimization: Set(None),
+        response_compression_enabled: Set(false),
+        trust_proxy_headers: Set(false),
+        trusted_header: Set("x-forwarded-for".to_string()),
+        trust_last_hop: Set(true),
+        failover_policy: Set("inherit".to_string()),
+        trusted_proxy_ranges: Set(Vec::new()),
+        forwarded_headers: Set("append".to_string()),
+        trusted_proxy_group_ids: Set(Vec::new()),
+        origin_verify_cert: Set(None),
+        downstream_timeout_secs: Set(60),
+        response_replace: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    site_oidc::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        site_id: Set(site2_row.id),
+        enabled: Set(true),
+        provider_id: Set(None),
+        cookie_secret: Set("site-two-cookie-secret-for-test".to_string()),
+        redirect_path: Set("/oauth2/callback".to_string()),
+        logout_path: Set("/logout".to_string()),
+        redirect_url: Set(String::new()),
+        cookie_name: Set("pingwaf_oidc".to_string()),
+        session_ttl_seconds: Set(3600),
+        claims_to_headers: Set(json!([])),
+        auth_mode: Set("all".to_string()),
+        access_mode: Set("all".to_string()),
+        access_rules: Set(json!([])),
+        created_at: Set(now),
+        updated_at: Set(now),
+        path: Set(String::new()),
+        match_type: Set("prefix".to_string()),
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    site_ssl::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        site_id: Set(site2_row.id),
+        cert_pem: Set(None),
+        key_pem: Set(None),
+        issuer: Set(None),
+        domain: Set("other.example.com".to_string()),
+        expires_at: Set(None),
+        auto_renew: Set(false),
+        acme_email: Set(None),
+        acme_challenge_type: Set(Some("http-01".to_string())),
+        acme_dns_provider: Set(None),
+        acme_dns_config: Set(None),
+        https_enabled: Set(true),
+        min_tls_version: Set("1.2".to_string()),
+        max_tls_version: Set(None),
+        self_signed: Set(false),
+        certificate_id: Set(None),
+        mtls_enabled: Set(false),
+        mtls_client_ca: Set(None),
+        mtls_organization: Set(None),
+        mtls_require_client_cert: Set(false),
+        hsts_enabled: Set(false),
+        hsts_max_age: Set(0),
+        always_use_https: Set(false),
+        http1_enabled: Set(true),
+        http2_enabled: Set(true),
+        pq_mode: Set("prefer".to_string()),
+        last_tls_version: Set(None),
+        last_kx_group: Set(None),
+        last_pq: Set(None),
+        last_posture_at: Set(None),
+        last_tls_backend: Set(None),
+        last_pq_available: Set(None),
+        created_at: Set(now),
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    let site_binding2 = auth_provider_binding::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        provider_id: Set(provider.id),
+        consumer_kind: Set("site".to_string()),
+        consumer_id: Set(Some(site2_row.id)),
+        enabled: Set(true),
+        config: Set(json!({
+            "client_id": "upstream-client",
+            "scopes": ["openid", "email", "profile"],
+            "extra_claims": ["groups"],
+        })),
+        config_version: Set(1),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    auth_binding_secret::ActiveModel {
+        binding_id: Set(site_binding2.id),
+        field: Set("client_secret".to_string()),
+        value: Set("upstream-secret-2".to_string()),
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    let site2_client_id =
+        runtime::client_id_for_binding("site", site_binding2.id);
+    assert_ne!(site_client_id, site2_client_id);
+    let (site2_verifier, site2_challenge) = pkce_pair();
+    let site2_authorize = |client_id: &str, redirect_uri: &str| {
+        let encoded = urlencoding::encode(redirect_uri);
+        format!(
+            "/auth-center/oauth2/authorize?response_type=code&client_id={client_id}&redirect_uri={encoded}&scope=openid%20email%20profile&state=site2-state&nonce=site2-nonce&code_challenge={site2_challenge}&code_challenge_method=S256"
+        )
+    };
+    let (status, _, _) = request(
+        &app,
+        Method::GET,
+        &site2_authorize(
+            &site2_client_id,
+            "https://app.example.com/oauth2/callback",
+        ),
+        vec![],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = request(
+        &app,
+        Method::GET,
+        &site2_authorize(
+            &site_client_id,
+            "https://other.example.com/oauth2/callback",
+        ),
+        vec![],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, headers, body) = request(
+        &app,
+        Method::GET,
+        &site2_authorize(
+            &site2_client_id,
+            "https://other.example.com/oauth2/callback",
+        ),
+        vec![],
+        None,
+    )
+    .await;
+    assert!(
+        status.is_redirection(),
+        "valid second-site authorize failed: {status}: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let site2_cookie = parse_cookie_header(&headers);
+    let site2_upstream = url::Url::parse(
+        headers
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .unwrap(),
+    )
+    .unwrap();
+    let site2_pairs: HashMap<String, String> =
+        site2_upstream.query_pairs().into_owned().collect();
+    assert_eq!(
+        site2_pairs.get("client_id").map(String::as_str),
+        Some("upstream-client")
+    );
+    let site2_upstream_state = site2_pairs.get("state").cloned().unwrap();
+    let site2_upstream_nonce = site2_pairs.get("nonce").cloned().unwrap();
+    nonce_by_code
+        .lock()
+        .unwrap()
+        .insert("upstream-site2-success".to_string(), site2_upstream_nonce);
+    let (status, headers, body) = request(
+        &app,
+        Method::GET,
+        &format!(
+            "/auth-center/oauth2/callback?code=upstream-site2-success&state={site2_upstream_state}"
+        ),
+        vec![("cookie", site2_cookie)],
+        None,
+    )
+    .await;
+    assert!(
+        status.is_redirection(),
+        "second-site callback failed: {status}: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let site2_down = url::Url::parse(
+        headers
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(site2_down.host_str(), Some("other.example.com"));
+    assert_eq!(site2_down.path(), "/oauth2/callback");
+    let site2_code = site2_down
+        .query_pairs()
+        .find(|(key, _)| key == "code")
+        .map(|(_, value)| value.to_string())
+        .unwrap();
+    let site2_client_secret = runtime::client_secret_for_binding(
+        &material.master_secret,
+        site_binding2.id,
+    );
+    let site_client_secret = runtime::client_secret_for_binding(
+        &material.master_secret,
+        site_binding.id,
+    );
+    let site2_encoded_redirect =
+        urlencoding::encode("https://other.example.com/oauth2/callback");
+    let site2_token_body = format!(
+        "grant_type=authorization_code&code={site2_code}&redirect_uri={site2_encoded_redirect}&code_verifier={site2_verifier}"
+    );
+    let (status, _, _) = request(
+        &app,
+        Method::POST,
+        "/auth-center/oauth2/token",
+        vec![(
+            "authorization",
+            format!(
+                "Basic {}",
+                STANDARD
+                    .encode(format!("{site_client_id}:{site_client_secret}"))
+            ),
+        )],
+        Some(site2_token_body.clone()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "another site's client must not redeem this site's code"
+    );
+    let (status, _, body) = request(
+        &app,
+        Method::POST,
+        "/auth-center/oauth2/token",
+        vec![(
+            "authorization",
+            format!(
+                "Basic {}",
+                STANDARD
+                    .encode(format!("{site2_client_id}:{site2_client_secret}"))
+            ),
+        )],
+        Some(site2_token_body),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "second-site token exchange failed: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let site2_token_json: Value = serde_json::from_slice(&body).unwrap();
+    let site2_id_token = site2_token_json["id_token"].as_str().unwrap();
+    let site2_key = jwks
+        .keys
+        .first()
+        .and_then(|jwk| DecodingKey::from_jwk(jwk).ok())
+        .expect("center signing key");
+    let mut site2_validation = Validation::new(Algorithm::ES256);
+    site2_validation.set_issuer(&[issuer]);
+    site2_validation.set_audience(&[site2_client_id.as_str()]);
+    site2_validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+    let site2_claims =
+        decode::<Value>(site2_id_token, &site2_key, &site2_validation)
+            .unwrap()
+            .claims;
+    assert_eq!(site2_claims["iss"], issuer);
+    assert_eq!(site2_claims["aud"], site2_client_id);
+    assert_eq!(site2_claims["nonce"], "site2-nonce");
+    let site2_sub = site2_claims["sub"].as_str().unwrap();
+    assert!(site2_sub.starts_with(&format!("oidc:{}:", provider.id)));
+    assert!(site2_sub.ends_with(":alice"));
+
     // Changing the consumer's callback configuration after authorize must
     // invalidate the in-flight flow before any authorization code is issued.
     let (status, headers, _) = request(
@@ -1067,6 +1423,14 @@ async fn oidc_facade_login_round_trip_and_negative_cases() {
         "site deletion must remove its authentication binding"
     );
     assert!(
+        auth_provider_binding::Entity::find_by_id(site_binding2.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .is_some(),
+        "deleting one site must not remove another site's binding"
+    );
+    assert!(
         auth_binding_secret::Entity::find()
             .filter(auth_binding_secret::Column::BindingId.eq(site_binding.id))
             .all(&db)
@@ -1126,6 +1490,232 @@ async fn oidc_facade_login_round_trip_and_negative_cases() {
     )
     .unwrap();
     let management_app = build_router(state.clone());
+
+    // B-05: every admin-only auth-center management route rejects anonymous
+    // callers with 401 and authenticated viewers with 403 before touching the
+    // database; the read-only site consumer endpoint keeps site-read rules.
+    let viewer_id = Uuid::new_v4();
+    let viewer_email = format!("auth-center-viewer-{tag}@example.com");
+    user::ActiveModel {
+        id: Set(viewer_id),
+        email: Set(viewer_email.clone()),
+        password_hash: Set("not-a-real-hash".to_string()),
+        auth_source: Set("local".to_string()),
+        break_glass: Set(false),
+        name: Set(Some("Auth Center Viewer".to_string())),
+        role: Set("viewer".to_string()),
+        disabled: Set(false),
+        must_change_password: Set(false),
+        token_version: Set(0),
+        created_at: Set(now),
+        updated_at: Set(now),
+    }
+    .insert(&db)
+    .await
+    .unwrap();
+    let viewer_token = create_token(
+        viewer_id,
+        &viewer_email,
+        "viewer",
+        0,
+        &state.config.jwt_secret,
+        1,
+    )
+    .unwrap();
+    let providers_before =
+        auth_provider::Entity::find().count(&db).await.unwrap();
+    let bindings_before = auth_provider_binding::Entity::find()
+        .count(&db)
+        .await
+        .unwrap();
+    let provider_before = auth_provider::Entity::find_by_id(provider.id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    let binding_before = auth_provider_binding::Entity::find_by_id(binding.id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    let settings_before = auth_center_setting::Entity::find_by_id(1)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    let admin_routes = vec![
+        (Method::GET, "/auth-center/settings".to_string(), None),
+        (
+            Method::PUT,
+            "/auth-center/settings".to_string(),
+            Some(json!({
+                "enabled": false,
+                "public_url": "https://attacker.example.com"
+            })),
+        ),
+        (Method::GET, "/auth-center/plugins".to_string(), None),
+        (Method::GET, "/auth-center/providers".to_string(), None),
+        (
+            Method::POST,
+            "/auth-center/providers".to_string(),
+            Some(json!({
+                "name": format!("viewer-denied-{tag}"),
+                "kind": "oidc",
+                "config": {"issuer": "https://idp.example.com"}
+            })),
+        ),
+        (
+            Method::GET,
+            format!("/auth-center/providers/{}", provider.id),
+            None,
+        ),
+        (
+            Method::PUT,
+            format!("/auth-center/providers/{}", provider.id),
+            Some(json!({"name": format!("viewer-renamed-{tag}")})),
+        ),
+        (
+            Method::DELETE,
+            format!("/auth-center/providers/{}", provider.id),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/auth-center/providers/{}/test", provider.id),
+            None,
+        ),
+        (Method::GET, "/auth-center/bindings".to_string(), None),
+        (
+            Method::POST,
+            "/auth-center/bindings".to_string(),
+            Some(json!({
+                "provider_id": provider.id.to_string(),
+                "consumer_kind": "portal",
+                "config": {"client_id": "viewer-denied"}
+            })),
+        ),
+        (
+            Method::GET,
+            format!("/auth-center/bindings/{}", binding.id),
+            None,
+        ),
+        (
+            Method::PUT,
+            format!("/auth-center/bindings/{}", binding.id),
+            Some(json!({"enabled": false})),
+        ),
+        (
+            Method::DELETE,
+            format!("/auth-center/bindings/{}", binding.id),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/auth-center/bindings/{}/test", binding.id),
+            None,
+        ),
+        (
+            Method::GET,
+            "/auth-center/consumers/console/bindings".to_string(),
+            None,
+        ),
+        (
+            Method::GET,
+            "/auth-center/consumers/portal/bindings".to_string(),
+            None,
+        ),
+    ];
+    for (method, path, body) in &admin_routes {
+        let (status, _, _) = anonymous_management_request(
+            &management_app,
+            method.clone(),
+            path,
+            body.clone(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "anonymous {method} {path} must be 401"
+        );
+        let (status, _, _) = management_request(
+            &management_app,
+            &viewer_token,
+            method.clone(),
+            path,
+            body.clone(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "viewer {method} {path} must be 403"
+        );
+    }
+    let (status, _, _) = anonymous_management_request(
+        &management_app,
+        Method::GET,
+        &format!("/auth-center/consumers/site/{}/bindings", site_row.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = management_request(
+        &management_app,
+        &viewer_token,
+        Method::GET,
+        &format!("/auth-center/consumers/site/{}/bindings", site_row.id),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a non-owner viewer must not discover another user's site bindings"
+    );
+    assert_eq!(
+        providers_before,
+        auth_provider::Entity::find().count(&db).await.unwrap()
+    );
+    assert_eq!(
+        bindings_before,
+        auth_provider_binding::Entity::find()
+            .count(&db)
+            .await
+            .unwrap()
+    );
+    let provider_after = auth_provider::Entity::find_by_id(provider.id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(provider_after.name, provider_before.name);
+    assert_eq!(provider_after.enabled, provider_before.enabled);
+    assert_eq!(provider_after.config, provider_before.config);
+    assert_eq!(
+        provider_after.config_version,
+        provider_before.config_version
+    );
+    let binding_after = auth_provider_binding::Entity::find_by_id(binding.id)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(binding_after.enabled, binding_before.enabled);
+    assert_eq!(binding_after.config, binding_before.config);
+    assert_eq!(binding_after.config_version, binding_before.config_version);
+    let settings_after = auth_center_setting::Entity::find_by_id(1)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settings_after.enabled, settings_before.enabled);
+    assert_eq!(settings_after.public_url, settings_before.public_url);
+    assert_eq!(
+        settings_after.config_version,
+        settings_before.config_version
+    );
+
     let (status, _, body) = management_request(
         &management_app,
         &admin_token,
@@ -1294,6 +1884,237 @@ async fn oidc_facade_login_round_trip_and_negative_cases() {
         String::from_utf8_lossy(&body)
     );
 
+    // B-07: concurrent duplicate creation and provider-delete/binding-create
+    // races must map constraint conflicts to explicit 4xx responses instead of
+    // 500s, leave no orphan rows, and never bypass the provider row lock.
+    let dup_provider_name = format!("race-dup-provider-{tag}");
+    let spawn_dup_provider = || {
+        let app = management_app.clone();
+        let token = admin_token.clone();
+        let body = json!({
+            "name": dup_provider_name,
+            "kind": "oidc",
+            "enabled": true,
+            "config": {"issuer": "https://idp.example.com"}
+        });
+        tokio::spawn(async move {
+            management_request(
+                &app,
+                &token,
+                Method::POST,
+                "/auth-center/providers",
+                Some(body),
+            )
+            .await
+        })
+    };
+    let (first_provider, second_provider) =
+        tokio::join!(spawn_dup_provider(), spawn_dup_provider());
+    let (first_status, _, first_body) = first_provider.unwrap();
+    let (second_status, _, second_body) = second_provider.unwrap();
+    let provider_statuses = [first_status, second_status];
+    assert_eq!(
+        provider_statuses
+            .iter()
+            .filter(|status| **status == StatusCode::OK)
+            .count(),
+        1,
+        "exactly one concurrent provider create must win: {first_status} {} / {second_status} {}",
+        String::from_utf8_lossy(&first_body),
+        String::from_utf8_lossy(&second_body)
+    );
+    for status in provider_statuses {
+        assert!(
+            matches!(
+                status,
+                StatusCode::OK | StatusCode::BAD_REQUEST | StatusCode::CONFLICT
+            ),
+            "concurrent provider create returned unexpected {status}"
+        );
+    }
+    let dup_provider_body = if first_status == StatusCode::OK {
+        &first_body
+    } else {
+        &second_body
+    };
+    let dup_provider_json: Value =
+        serde_json::from_slice(dup_provider_body).unwrap();
+    let dup_provider_id =
+        Uuid::parse_str(dup_provider_json["id"].as_str().unwrap()).unwrap();
+    let (status, _, _) = management_request(
+        &management_app,
+        &admin_token,
+        Method::POST,
+        "/auth-center/providers",
+        Some(json!({
+            "name": dup_provider_name,
+            "kind": "oidc",
+            "enabled": true,
+            "config": {"issuer": "https://idp.example.com"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let spawn_dup_binding = || {
+        let app = management_app.clone();
+        let token = admin_token.clone();
+        let body = json!({
+            "provider_id": dup_provider_id.to_string(),
+            "consumer_kind": "console",
+            "enabled": true,
+            "config": {"client_id": "race-duplicate-client"},
+            "secrets": {}
+        });
+        tokio::spawn(async move {
+            management_request(
+                &app,
+                &token,
+                Method::POST,
+                "/auth-center/bindings",
+                Some(body),
+            )
+            .await
+        })
+    };
+    let (first_binding, second_binding) =
+        tokio::join!(spawn_dup_binding(), spawn_dup_binding());
+    let (first_status, _, first_body) = first_binding.unwrap();
+    let (second_status, _, second_body) = second_binding.unwrap();
+    let binding_statuses = [first_status, second_status];
+    assert_eq!(
+        binding_statuses
+            .iter()
+            .filter(|status| **status == StatusCode::OK)
+            .count(),
+        1,
+        "exactly one concurrent binding create must win: {first_status} {} / {second_status} {}",
+        String::from_utf8_lossy(&first_body),
+        String::from_utf8_lossy(&second_body)
+    );
+    for status in binding_statuses {
+        assert!(
+            matches!(
+                status,
+                StatusCode::OK | StatusCode::BAD_REQUEST | StatusCode::CONFLICT
+            ),
+            "concurrent binding create returned unexpected {status}"
+        );
+    }
+    let dup_binding_body = if first_status == StatusCode::OK {
+        &first_body
+    } else {
+        &second_body
+    };
+    let dup_binding_json: Value =
+        serde_json::from_slice(dup_binding_body).unwrap();
+    let dup_binding_id =
+        Uuid::parse_str(dup_binding_json["id"].as_str().unwrap()).unwrap();
+    let _ = auth_provider_binding::Entity::delete_by_id(dup_binding_id)
+        .exec(&db)
+        .await;
+    let _ = auth_provider::Entity::delete_by_id(dup_provider_id)
+        .exec(&db)
+        .await;
+
+    let (status, _, body) = management_request(
+        &management_app,
+        &admin_token,
+        Method::POST,
+        "/auth-center/providers",
+        Some(json!({
+            "name": format!("race-delete-provider-{tag}"),
+            "kind": "oidc",
+            "enabled": true,
+            "config": {"issuer": "https://idp.example.com"}
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "create disposable provider failed: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let race_delete_provider: Value = serde_json::from_slice(&body).unwrap();
+    let race_delete_provider_id =
+        Uuid::parse_str(race_delete_provider["id"].as_str().unwrap()).unwrap();
+    let delete_app = management_app.clone();
+    let delete_token = admin_token.clone();
+    let create_app = management_app.clone();
+    let create_token = admin_token.clone();
+    let delete_handle = tokio::spawn(async move {
+        management_request(
+            &delete_app,
+            &delete_token,
+            Method::DELETE,
+            &format!("/auth-center/providers/{race_delete_provider_id}"),
+            None,
+        )
+        .await
+    });
+    let create_handle = tokio::spawn(async move {
+        management_request(
+            &create_app,
+            &create_token,
+            Method::POST,
+            "/auth-center/bindings",
+            Some(json!({
+                "provider_id": race_delete_provider_id.to_string(),
+                "consumer_kind": "console",
+                "enabled": true,
+                "config": {"client_id": "race-delete-client"},
+                "secrets": {}
+            })),
+        )
+        .await
+    });
+    let (delete_result, create_result) =
+        tokio::join!(delete_handle, create_handle);
+    let (delete_status, _, _) = delete_result.unwrap();
+    let (create_status, _, _) = create_result.unwrap();
+    assert_ne!(delete_status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_ne!(create_status, StatusCode::INTERNAL_SERVER_ERROR);
+    let remaining_provider =
+        auth_provider::Entity::find_by_id(race_delete_provider_id)
+            .one(&db)
+            .await
+            .unwrap();
+    let remaining_bindings = auth_provider_binding::Entity::find()
+        .filter(
+            auth_provider_binding::Column::ProviderId
+                .eq(race_delete_provider_id),
+        )
+        .all(&db)
+        .await
+        .unwrap();
+    if remaining_provider.is_some() {
+        assert_eq!(
+            delete_status,
+            StatusCode::CONFLICT,
+            "delete must lose when a binding races in"
+        );
+        assert_eq!(create_status, StatusCode::OK);
+        assert_eq!(remaining_bindings.len(), 1);
+        let _ = auth_provider_binding::Entity::delete_by_id(
+            remaining_bindings[0].id,
+        )
+        .exec(&db)
+        .await;
+        let _ = auth_provider::Entity::delete_by_id(race_delete_provider_id)
+            .exec(&db)
+            .await;
+    } else {
+        assert_eq!(delete_status, StatusCode::OK);
+        assert!(matches!(
+            create_status,
+            StatusCode::BAD_REQUEST
+                | StatusCode::NOT_FOUND
+                | StatusCode::CONFLICT
+        ));
+        assert!(remaining_bindings.is_empty());
+    }
+
     // Missing signing material must fail closed instead of advertising an
     // unusable key/issuer.
     let mut active: auth_center_setting::ActiveModel =
@@ -1325,7 +2146,9 @@ async fn oidc_facade_login_round_trip_and_negative_cases() {
     let _ = auth_provider::Entity::delete_by_id(race_provider_id)
         .exec(&db)
         .await;
+    let _ = site::Entity::delete_by_id(site2_row.id).exec(&db).await;
     let _ = user::Entity::delete_by_id(site_user.id).exec(&db).await;
+    let _ = user::Entity::delete_by_id(viewer_id).exec(&db).await;
     let _ = user::Entity::delete_by_id(admin_id).exec(&db).await;
     let _ = auth_provider_binding::Entity::delete_by_id(binding.id)
         .exec(&db)

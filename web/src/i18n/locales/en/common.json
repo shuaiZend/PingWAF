@@ -405,7 +405,8 @@
     "oidcCallbackFailed": "Sign-in could not be completed.",
     "oidcCallbackFailedTitle": "Sign-in failed",
     "oidcCallbackMissingCode": "The callback did not include an authorization code.",
-    "backToLogin": "Back to sign-in"
+    "backToLogin": "Back to sign-in",
+    "authCenterBadge": "Auth Center"
   },
   "pages": {
     "origin": {

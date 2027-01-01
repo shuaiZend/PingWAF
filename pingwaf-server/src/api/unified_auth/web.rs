@@ -120,8 +120,7 @@ pub(super) fn safe_next(raw: Option<&str>) -> String {
         return "/".to_string();
     };
     if parsed.origin() != base.origin()
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
+        || crate::auth::oidc_http::url_has_userinfo(value, &parsed)
     {
         return "/".to_string();
     }
@@ -149,14 +148,25 @@ fn csrf_cookie(settings: &PortalSettings, value: &str, max_age: i64) -> String {
 }
 
 fn same_portal_origin(origin: &str, expected_issuer: &str) -> bool {
-    let Ok(origin_url) = url::Url::parse(origin.trim()) else {
+    if crate::auth::oidc_http::raw_url_has_whitespace_or_control(origin)
+        || crate::auth::oidc_http::raw_url_has_whitespace_or_control(
+            expected_issuer.trim(),
+        )
+    {
+        return false;
+    }
+    let origin = origin.trim();
+    let Ok(origin_url) = url::Url::parse(origin) else {
         return false;
     };
-    let Ok(expected_url) = url::Url::parse(expected_issuer) else {
+    let Ok(expected_url) = url::Url::parse(expected_issuer.trim()) else {
         return false;
     };
-    if !origin_url.username().is_empty()
-        || origin_url.password().is_some()
+    if crate::auth::oidc_http::url_has_userinfo(origin, &origin_url)
+        || crate::auth::oidc_http::url_has_userinfo(
+            expected_issuer.trim(),
+            &expected_url,
+        )
         || origin_url.path() != "/"
         || origin_url.query().is_some()
         || origin_url.fragment().is_some()
@@ -354,6 +364,18 @@ mod tests {
         assert!(!same_portal_origin("", "https://sso.pingwaf.local"));
         assert!(!same_portal_origin(
             "https://sso.pingwaf.local/path",
+            "https://sso.pingwaf.local"
+        ));
+        assert!(!same_portal_origin(
+            "https://@sso.pingwaf.local",
+            "https://sso.pingwaf.local"
+        ));
+        assert!(!same_portal_origin(
+            "https://user@sso.pingwaf.local",
+            "https://sso.pingwaf.local"
+        ));
+        assert!(!same_portal_origin(
+            "https://sso.pingwaf.local\n",
             "https://sso.pingwaf.local"
         ));
 

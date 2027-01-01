@@ -381,6 +381,56 @@ pub async fn start_server(mut config: ServerConfig) -> anyhow::Result<()> {
     let _auth_center_supervisor =
         state.auth_center_runtime.spawn_supervisor(state.clone());
 
+    // Console Auth Center PKCE/one-time state cleanup: expired states (and
+    // their encrypted PKCE verifiers) and expired/consumed Console codes are
+    // pruned periodically; identity mappings are never touched by TTL cleanup.
+    match crate::auth_center::consumer::cleanup_console_auth_center_state(&db)
+        .await
+    {
+        Ok((states, codes)) if states > 0 || codes > 0 => {
+            tracing::info!(
+                states,
+                codes,
+                "console auth-center expired state pruned at startup"
+            );
+        },
+        Ok(_) => {},
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "console auth-center startup state cleanup failed"
+            );
+        },
+    }
+    let cleanup_db = state.db.clone();
+    let _console_auth_center_cleanup = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            match crate::auth_center::consumer::cleanup_console_auth_center_state(
+                &cleanup_db,
+            )
+            .await
+            {
+                Ok((states, codes)) if states > 0 || codes > 0 => {
+                    tracing::debug!(
+                        states,
+                        codes,
+                        "console auth-center expired state pruned"
+                    );
+                },
+                Ok(_) => {},
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "console auth-center state cleanup failed"
+                    );
+                },
+            }
+        }
+    });
+
     // ── 7. HTTP (Axum) ───────────────────────────────────────────────────────
     let http_listener = TcpListener::bind(http_addr).await.map_err(|err| {
         anyhow::anyhow!("failed to bind HTTP address {http_addr}: {err}")
