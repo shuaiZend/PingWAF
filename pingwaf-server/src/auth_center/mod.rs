@@ -19,6 +19,29 @@ use serde_json::Value;
 /// Replaces stored secret values in API responses.
 pub const SECRET_MASK: &str = "***";
 
+const MAX_CLAIM_NAME_LEN: usize = 256;
+
+/// Validates and trims a claim name shared by the built-in provider plugins.
+/// Claim names must be printable ASCII without whitespace or control bytes so
+/// persisted configuration cannot diverge from runtime claim handling.
+pub(crate) fn validate_claim_name(
+    raw: &str,
+    label: &str,
+) -> Result<String, String> {
+    let value = raw.trim();
+    if value.is_empty() || value.len() > MAX_CLAIM_NAME_LEN {
+        return Err(format!(
+            "{label} must be 1-{MAX_CLAIM_NAME_LEN} characters"
+        ));
+    }
+    if value.bytes().any(|byte| !(0x21..=0x7e).contains(&byte)) {
+        return Err(format!(
+            "{label} must not contain whitespace or control characters"
+        ));
+    }
+    Ok(value.to_string())
+}
+
 /// A configuration field advertised by a provider plugin.
 #[derive(Clone, Debug, Serialize)]
 pub struct PluginFieldInfo {

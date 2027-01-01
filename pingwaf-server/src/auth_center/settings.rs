@@ -124,13 +124,13 @@ pub fn normalize_public_url(raw: &str) -> Result<String, String> {
     if url.scheme() != "http" && url.scheme() != "https" {
         return Err("public_url must use http or https".to_string());
     }
-    if !url.username().is_empty() || url.password().is_some() {
+    if crate::auth::oidc_http::url_has_userinfo(&candidate, &url) {
         return Err("public_url must not include credentials".to_string());
     }
     let Some(host) = url.host_str() else {
         return Err("public_url must include a host".to_string());
     };
-    if url.scheme() == "http" && !is_loopback_host(host) {
+    if url.scheme() == "http" && !crate::net_policy::is_loopback_host(host) {
         return Err(
             "public_url must use HTTPS (HTTP is only allowed for localhost)"
                 .to_string(),
@@ -144,16 +144,6 @@ pub fn normalize_public_url(raw: &str) -> Result<String, String> {
     }
     url.set_path("");
     Ok(url.to_string().trim_end_matches('/').to_string())
-}
-
-/// Whether `host` names localhost or a loopback IP.
-pub fn is_loopback_host(host: &str) -> bool {
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .map(|ip| ip.is_loopback())
-            .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -174,11 +164,25 @@ mod tests {
             normalize_public_url("http://127.0.0.1:9082").unwrap(),
             "http://127.0.0.1:9082"
         );
+        assert_eq!(
+            normalize_public_url("http://localhost:9082").unwrap(),
+            "http://localhost:9082"
+        );
+        assert_eq!(
+            normalize_public_url("https://auth.pingwaf.local").unwrap(),
+            "https://auth.pingwaf.local"
+        );
         assert_eq!(normalize_public_url("  ").unwrap(), "");
         assert!(normalize_public_url("auth.pingwaf.local/path").is_err());
         assert!(normalize_public_url("ftp://auth.pingwaf.local").is_err());
         assert!(normalize_public_url("http://auth.pingwaf.local").is_err());
+        assert!(normalize_public_url("https://@auth.pingwaf.local").is_err());
+        assert!(normalize_public_url("http://@localhost:9082").is_err());
+        assert!(
+            normalize_public_url("https://user@auth.pingwaf.local").is_err()
+        );
         assert!(normalize_public_url("https://u:p@auth.pingwaf.local").is_err());
+        assert!(normalize_public_url("@auth.pingwaf.local").is_err());
     }
 
     #[test]

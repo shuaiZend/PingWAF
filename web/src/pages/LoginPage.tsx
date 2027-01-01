@@ -357,6 +357,11 @@ export function LoginPage() {
                   onClick={() => startOidc(provider.id)}
                 >
                   {t('auth.continueWith', { provider: provider.name })}
+                  {provider.source === 'auth_center' && (
+                    <span className="ml-2 rounded bg-recessed px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-fg-subtle">
+                      {t('auth.authCenterBadge')}
+                    </span>
+                  )}
                 </Button>
               ))}
             </div>

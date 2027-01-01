@@ -12,6 +12,8 @@
 
 预编译二进制仅提供 **Linux amd64 / arm64**（[Releases](https://github.com/shuaiZend/PingWAF/releases)）。
 
+> **发布与最终验收必须使用 Release 构建。** debug 构建可能不内嵌前端资源（访问 `/` 可能返回 `404` / `no frontend assets embedded`），不能作为最终交付或验收产物；Release 构建需验证首页与 JS/CSS 静态资源返回 HTTP 200，并记录 `pingwaf --version`、commit SHA 与产物 SHA-256。详见 [deployment.md → Release 构建与验收要求](./deployment.md#11-release-构建与验收要求)。
+
 ## 2. 首次启动前的安全默认值
 
 源码/二进制方式直接运行时，代码默认**允许自助注册**，且未设置静态加密主密钥。首次启动请至少：

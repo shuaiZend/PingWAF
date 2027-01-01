@@ -184,6 +184,13 @@ impl LdapPlugin {
     }
 
     async fn connect(provider: &Value) -> Result<ldap3::Ldap, String> {
+        Self::connect_inner(provider, None).await
+    }
+
+    async fn connect_inner(
+        provider: &Value,
+        tls_config: Option<std::sync::Arc<rustls::ClientConfig>>,
+    ) -> Result<ldap3::Ldap, String> {
         let deadline = tokio::time::Instant::now() + LDAP_CONNECT_TIMEOUT;
         let url_raw = provider["url"]
             .as_str()
@@ -229,8 +236,11 @@ impl LdapPlugin {
         let std_stream = stream
             .into_std()
             .map_err(|_| "LDAP connection failed".to_string())?;
-        let settings = Self::ldap_settings(provider)
+        let mut settings = Self::ldap_settings(provider)
             .set_std_stream(StdStream::Tcp(std_stream));
+        if let Some(config) = tls_config {
+            settings = settings.set_config(config);
+        }
         let remaining =
             deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -854,6 +864,9 @@ fn validate_ldap_url(
     if raw.is_empty() || raw.len() > MAX_URL_LEN {
         return Err(format!("url must be 1-{MAX_URL_LEN} characters"));
     }
+    if crate::auth::oidc_http::raw_url_has_whitespace_or_control(raw) {
+        return Err("url must be an absolute ldap(s) URL".to_string());
+    }
     let url = url::Url::parse(raw)
         .map_err(|_| "url must be an absolute ldap(s) URL".to_string())?;
     let scheme = url.scheme();
@@ -869,7 +882,7 @@ fn validate_ldap_url(
     if scheme == "ldaps" && start_tls {
         return Err("start_tls is only valid for ldap:// URLs".to_string());
     }
-    if !url.username().is_empty() || url.password().is_some() {
+    if crate::auth::oidc_http::url_has_userinfo(raw, &url) {
         return Err("url must not contain credentials".to_string());
     }
     if !matches!(url.path(), "" | "/") {
@@ -904,8 +917,10 @@ fn normalize_scopes(value: &Value) -> Result<Vec<String>, String> {
         if scope.len() > 128 {
             return Err("scope must be at most 128 characters".to_string());
         }
-        if scope.contains(char::is_whitespace) {
-            return Err(format!("scope '{scope}' must not contain whitespace"));
+        if !crate::auth::oidc::is_valid_scope_token(scope) {
+            return Err(format!(
+                "scope '{scope}' must be a valid scope token (no whitespace or invalid characters)"
+            ));
         }
         if !scopes.contains(&scope.to_string()) {
             scopes.push(scope.to_string());
@@ -938,13 +953,10 @@ fn normalize_extra_claims(
         if claim.is_empty() {
             continue;
         }
-        if claim.len() > 256 {
-            return Err(
-                "extra claim names must be at most 256 characters".to_string()
-            );
-        }
-        if !claims.contains(&claim.to_string()) {
-            claims.push(claim.to_string());
+        let claim =
+            crate::auth_center::validate_claim_name(claim, "extra claim")?;
+        if !claims.contains(&claim) {
+            claims.push(claim);
         }
     }
     Ok(claims)
@@ -1004,6 +1016,19 @@ mod tests {
             .contains("private network"));
         private["allow_private_network"] = json!(true);
         assert!(p.validate_provider_config(&private).is_ok());
+
+        let mut empty_userinfo = provider();
+        empty_userinfo["url"] = json!("ldaps://@ldap.example.com:636");
+        assert!(p
+            .validate_provider_config(&empty_userinfo)
+            .unwrap_err()
+            .contains("credentials"));
+        let mut control = provider();
+        control["url"] = json!("ldaps://ldap.example.com:636\n/x");
+        assert!(p
+            .validate_provider_config(&control)
+            .unwrap_err()
+            .contains("ldap(s) URL"));
 
         let mut start_tls = provider();
         start_tls["start_tls"] = json!(true);
@@ -1085,6 +1110,217 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn starttls_upgrades_to_verified_tls_and_binds() {
+        use std::sync::Arc;
+
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::TlsAcceptor;
+
+        async fn read_frame<S: AsyncRead + Unpin>(
+            stream: &mut S,
+        ) -> Option<Vec<u8>> {
+            let mut head = [0u8; 2];
+            stream.read_exact(&mut head).await.ok()?;
+            if head[0] != 0x30 {
+                return None;
+            }
+            let len = if head[1] & 0x80 == 0 {
+                head[1] as usize
+            } else {
+                let count = (head[1] & 0x7f) as usize;
+                let mut bytes = vec![0u8; count];
+                stream.read_exact(&mut bytes).await.ok()?;
+                bytes
+                    .iter()
+                    .fold(0usize, |acc, byte| (acc << 8) | (*byte as usize))
+            };
+            let mut body = vec![0u8; len];
+            stream.read_exact(&mut body).await.ok()?;
+            Some(body)
+        }
+
+        fn parse_message(body: &[u8]) -> Option<(i64, u8)> {
+            let mut idx = 0usize;
+            let (id_tag, id_bytes) = read_tlv(body, &mut idx)?;
+            if id_tag != 0x02 {
+                return None;
+            }
+            let msg_id = parse_int(id_bytes);
+            let (op_tag, _) = read_tlv(body, &mut idx)?;
+            Some((msg_id, op_tag))
+        }
+
+        fn result_message(msg_id: i64, op_tag: u8) -> Vec<u8> {
+            let mut content = ber_enum(0);
+            content.extend(ber_octet(""));
+            content.extend(ber_octet(""));
+            let mut body = ber_int(msg_id);
+            body.extend(ber_tlv(op_tag, &content));
+            ber_tlv(0x30, &body)
+        }
+
+        fn ber_len(len: usize) -> Vec<u8> {
+            if len < 128 {
+                return vec![len as u8];
+            }
+            let mut bytes = Vec::new();
+            let mut n = len;
+            while n > 0 {
+                bytes.push((n & 0xff) as u8);
+                n >>= 8;
+            }
+            bytes.reverse();
+            let mut out = vec![0x80 | bytes.len() as u8];
+            out.extend(bytes);
+            out
+        }
+
+        fn ber_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            out.extend(ber_len(content.len()));
+            out.extend(content);
+            out
+        }
+
+        fn ber_int(value: i64) -> Vec<u8> {
+            if value == 0 {
+                return ber_tlv(0x02, &[0]);
+            }
+            let mut bytes = Vec::new();
+            let mut n = value;
+            while n > 0 {
+                bytes.push((n & 0xff) as u8);
+                n >>= 8;
+            }
+            bytes.reverse();
+            if bytes[0] & 0x80 != 0 {
+                bytes.insert(0, 0);
+            }
+            ber_tlv(0x02, &bytes)
+        }
+
+        fn ber_octet(value: &str) -> Vec<u8> {
+            ber_tlv(0x04, value.as_bytes())
+        }
+
+        fn ber_enum(value: u8) -> Vec<u8> {
+            ber_tlv(0x0a, &[value])
+        }
+
+        fn read_tlv<'a>(
+            buf: &'a [u8],
+            idx: &mut usize,
+        ) -> Option<(u8, &'a [u8])> {
+            if *idx >= buf.len() {
+                return None;
+            }
+            let tag = buf[*idx];
+            *idx += 1;
+            if *idx >= buf.len() {
+                return None;
+            }
+            let first = buf[*idx];
+            *idx += 1;
+            let len = if first & 0x80 == 0 {
+                first as usize
+            } else {
+                let count = (first & 0x7f) as usize;
+                if count == 0 || *idx + count > buf.len() {
+                    return None;
+                }
+                let mut value = 0usize;
+                for byte in &buf[*idx..*idx + count] {
+                    value = (value << 8) | (*byte as usize);
+                }
+                *idx += count;
+                value
+            };
+            if *idx + len > buf.len() {
+                return None;
+            }
+            let content = &buf[*idx..*idx + len];
+            *idx += len;
+            Some((tag, content))
+        }
+
+        fn parse_int(bytes: &[u8]) -> i64 {
+            bytes
+                .iter()
+                .fold(0i64, |acc, byte| (acc << 8) | (*byte as i64))
+        }
+
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()])
+                .unwrap();
+        let cert_der = certified.cert.der().clone();
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certified.signing_key.serialize_der(),
+        ));
+        #[allow(deprecated)]
+        let ring_provider = rustls::crypto::ring::default_provider();
+        let _ = ring_provider.clone().install_default();
+        let crypto = Arc::new(ring_provider);
+        let server_config =
+            rustls::ServerConfig::builder_with_provider(crypto.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der.clone()], key_der)
+                .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let first = read_frame(&mut stream).await.unwrap();
+            let (msg_id, op_tag) = parse_message(&first).unwrap();
+            assert_eq!(op_tag, 0x77, "expected LDAP StartTLS extended request");
+            stream
+                .write_all(&result_message(msg_id, 0x78))
+                .await
+                .unwrap();
+            let mut tls = acceptor.accept(stream).await.unwrap();
+            let bind = read_frame(&mut tls).await.unwrap();
+            let (bind_id, bind_tag) = parse_message(&bind).unwrap();
+            assert_eq!(bind_tag, 0x60, "expected LDAP bind after StartTLS");
+            tls.write_all(&result_message(bind_id, 0x61)).await.unwrap();
+            true
+        });
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_config = rustls::ClientConfig::builder_with_provider(crypto)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let provider_config = json!({
+            "url": format!("ldap://127.0.0.1:{port}"),
+            "base_dn": "ou=people,dc=example,dc=com",
+            "user_filter": "(uid={username})",
+            "start_tls": true,
+            "allow_private_network": true,
+        });
+        let mut ldap = LdapPlugin::connect_inner(
+            &provider_config,
+            Some(Arc::new(client_config)),
+        )
+        .await
+        .expect("StartTLS connection with trusted certificate");
+        LdapPlugin::bind_service(&mut ldap, &json!({}), &BTreeMap::new())
+            .await
+            .expect("bind over StartTLS");
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            ldap.unbind(),
+        )
+        .await;
+        assert!(server.await.unwrap());
+    }
+
+    #[tokio::test]
     async fn ldaps_rejects_untrusted_server_certificate() {
         use std::sync::Arc;
 
@@ -1138,5 +1374,45 @@ mod tests {
     fn ldap_plugin_uses_credential_form_mode() {
         assert_eq!(plugin().login_mode(), LoginMode::CredentialsForm);
         assert_eq!(plugin().secret_fields(), &["bind_password"]);
+    }
+    #[test]
+    fn binding_scope_and_claim_names_use_shared_validation() {
+        let p = plugin();
+        let config = p
+            .validate_binding_config(
+                &json!({
+                    "scopes": ["boundary!#[]~", "api://foo.bar/baz"],
+                    "extra_claims": ["groups", "custom:claim"]
+                }),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            config["scopes"],
+            json!(["openid", "boundary!#[]~", "api://foo.bar/baz"])
+        );
+        assert_eq!(config["extra_claims"], json!(["groups", "custom:claim"]));
+
+        for scope in ["bad scope", "email\"quoted", "email\\slash", "邮箱"] {
+            let err = p
+                .validate_binding_config(
+                    &json!({"scopes": [scope]}),
+                    &BTreeMap::new(),
+                )
+                .unwrap_err();
+            assert!(err.contains("scope"), "{scope}: {err}");
+        }
+        assert!(p
+            .validate_binding_config(
+                &json!({"extra_claims": ["bad claim"]}),
+                &BTreeMap::new(),
+            )
+            .is_err());
+        assert!(p
+            .validate_binding_config(
+                &json!({"extra_claims": ["bad\nclaim"]}),
+                &BTreeMap::new(),
+            )
+            .is_err());
     }
 }

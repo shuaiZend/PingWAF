@@ -405,7 +405,8 @@
     "oidcCallbackFailed": "无法完成登录。",
     "oidcCallbackFailedTitle": "登录失败",
     "oidcCallbackMissingCode": "回调未包含授权码。",
-    "backToLogin": "返回登录"
+    "backToLogin": "返回登录",
+    "authCenterBadge": "认证中心"
   },
   "pages": {
     "origin": {

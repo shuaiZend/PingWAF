@@ -67,6 +67,8 @@ export interface LoginResponse {
   token_type: string
   expires_in: number
   user: User
+  /** Server-validated post-login path for Auth Center console codes only. */
+  redirect_after?: string
 }
 
 /** `api::auth::AuthStatus` */
@@ -90,6 +92,8 @@ export interface AuthStatus {
 export interface PublicOidcProvider {
   id: string
   name: string
+  /** `legacy` or `auth_center`; display metadata only. */
+  source?: 'legacy' | 'auth_center' | string
 }
 
 /** `api::passkeys::PasskeySummary` */

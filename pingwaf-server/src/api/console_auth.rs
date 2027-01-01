@@ -358,18 +358,6 @@ pub async fn break_glass_exists(
     Ok(query.one(&state.db).await?.is_some())
 }
 
-/// Kept private to this module: no route returns raw identity rows.
-#[allow(dead_code)]
-async fn identity_count(
-    state: &AppState,
-    user_id: uuid::Uuid,
-) -> Result<u64, ApiError> {
-    Ok(console_user_identity::Entity::find()
-        .filter(console_user_identity::Column::UserId.eq(user_id))
-        .count(&state.db)
-        .await?)
-}
-
 // ─── Console OIDC providers ───────────────────────────────────────────────
 
 #[derive(Debug, Serialize)]
@@ -535,6 +523,9 @@ fn validate_issuer(
     if issuer.is_empty() || issuer.len() > MAX_ISSUER {
         return Err(ApiError::BadRequest("an issuer URL is required".into()));
     }
+    if crate::auth::oidc_http::raw_url_has_whitespace_or_control(issuer) {
+        return Err(ApiError::BadRequest("issuer is not a valid URL".into()));
+    }
     let url = Url::parse(issuer).map_err(|_| {
         ApiError::BadRequest("issuer is not a valid URL".into())
     })?;
@@ -544,7 +535,7 @@ fn validate_issuer(
             "issuer must use https; http requires allow_insecure_http".into(),
         ));
     }
-    if url.username() != "" || url.password().is_some() {
+    if crate::auth::oidc_http::url_has_userinfo(issuer, &url) {
         return Err(ApiError::BadRequest(
             "issuer must not contain credentials".into(),
         ));
@@ -1120,6 +1111,12 @@ mod tests {
             false
         )
         .is_err());
+        assert!(
+            validate_issuer("https://@idp.example.com", false, false).is_err()
+        );
+        assert!(validate_issuer("http://@localhost", true, true).is_err());
+        assert!(validate_issuer("https://idp.example.com\n/x", false, false)
+            .is_err());
         assert!(validate_issuer("https://idp.example.com?x=1", false, false)
             .is_err());
     }

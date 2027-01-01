@@ -63,6 +63,51 @@ pub struct OidcHttpPolicy {
     pub loopback_only_http: bool,
 }
 
+/// Returns the raw authority component after `scheme://`, stopping before
+/// path, query and fragment. Returns `None` when the explicit authority prefix
+/// is missing or the authority is empty.
+pub(crate) fn raw_authority<'a>(raw: &'a str, scheme: &str) -> Option<&'a str> {
+    let prefix = format!("{scheme}://");
+    if !raw
+        .get(..prefix.len())
+        .is_some_and(|value| value.eq_ignore_ascii_case(&prefix))
+    {
+        return None;
+    }
+    let authority = raw
+        .get(prefix.len()..)?
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    if authority.is_empty() {
+        None
+    } else {
+        Some(authority)
+    }
+}
+
+/// True when the raw authority contains the Userinfo delimiter `@`, including
+/// empty-username forms (`https://@host`) where URL parsers expose no username
+/// or password.
+fn authority_has_userinfo(authority: &str) -> bool {
+    authority.contains('@')
+}
+
+/// True when the raw URL or parsed URL carries a Userinfo component,
+/// including the empty-username `https://@host` form that username/password
+/// getters alone do not report.
+pub(crate) fn url_has_userinfo(raw: &str, url: &Url) -> bool {
+    raw_authority(raw, url.scheme()).is_some_and(authority_has_userinfo)
+        || !url.username().is_empty()
+        || url.password().is_some()
+}
+
+/// True when the raw URL contains whitespace or control characters that URL
+/// parsers might silently strip or normalize.
+pub(crate) fn raw_url_has_whitespace_or_control(raw: &str) -> bool {
+    raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+}
+
 /// Validates an OIDC endpoint URL before it is sent through the controlled
 /// client. `openidconnect` may issue requests for URLs taken directly from a
 /// discovery document (for example the automatic JWKS fetch), so validating
@@ -72,6 +117,9 @@ pub fn validate_endpoint_url(
     policy: OidcHttpPolicy,
     label: &str,
 ) -> Result<Url, String> {
+    if raw_url_has_whitespace_or_control(raw) {
+        return Err(format!("OIDC {label} is not a valid URL"));
+    }
     let url = Url::parse(raw)
         .map_err(|_| format!("OIDC {label} is not a valid URL"))?;
     if url.scheme() == "http" {
@@ -83,7 +131,7 @@ pub fn validate_endpoint_url(
         if policy.loopback_only_http
             && !url
                 .host_str()
-                .is_some_and(crate::auth_center::settings::is_loopback_host)
+                .is_some_and(crate::net_policy::is_loopback_host)
         {
             return Err(format!(
                 "OIDC {label} must use loopback HTTP when loopback-only HTTP is enforced"
@@ -94,8 +142,14 @@ pub fn validate_endpoint_url(
             "OIDC {label} must use HTTPS (HTTP requires allow_insecure_http)"
         ));
     }
-    if !url.username().is_empty() || url.password().is_some() {
+    if raw_authority(raw, url.scheme()).is_none() {
+        return Err(format!("OIDC {label} is not a valid URL"));
+    }
+    if url_has_userinfo(raw, &url) {
         return Err(format!("OIDC {label} must not include credentials"));
+    }
+    if url.fragment().is_some() {
+        return Err(format!("OIDC {label} must not include a fragment"));
     }
     let host = url
         .host_str()
@@ -269,9 +323,8 @@ impl<'c> AsyncHttpClient<'c> for OidcHttpClient {
 /// Create a fresh instance for every request/attempt; state is local to this
 /// instance and is never shared with another operation. Keep the instance
 /// private to one sequential protocol call chain (not concurrently shared).
-/// The type is verified by adapter tests here and will be wired into the
-/// Token Exchange / JWKS flows by the subsequent protocol migration PR.
-#[allow(dead_code)]
+/// Token Exchange uses it for per-attempt status tracking and JWKS uses it for
+/// single-operation response body capture.
 pub(crate) struct OidcHttpOperation {
     client: OidcHttpClient,
     last_status: Mutex<Option<u16>>,
@@ -279,7 +332,6 @@ pub(crate) struct OidcHttpOperation {
     capture_body: bool,
 }
 
-#[allow(dead_code)]
 impl OidcHttpOperation {
     pub(crate) fn new(policy: OidcHttpPolicy) -> Result<Self, String> {
         Self::with_timeout(policy, REQUEST_TIMEOUT, false)
@@ -360,7 +412,6 @@ impl OidcHttpOperation {
     }
 }
 
-#[allow(dead_code)]
 impl<'c> AsyncHttpClient<'c> for OidcHttpOperation {
     type Error = OidcHttpError;
     type Future = Pin<
@@ -943,6 +994,54 @@ mod tests {
             "adapter must not route through environment proxy"
         );
     }
+    #[test]
+    fn endpoint_url_rejects_userinfo_whitespace_and_fragments() {
+        let policy = OidcHttpPolicy {
+            allow_insecure_http: true,
+            allow_private_network: true,
+            loopback_only_http: false,
+        };
+        for invalid in [
+            "https://@example.com/token",
+            "http://@localhost/token",
+            "https://user:pass@example.com/token",
+            "https://user@example.com/token",
+            "https://%40@app.example.com/token",
+        ] {
+            let err = validate_endpoint_url(invalid, policy, "token_endpoint")
+                .unwrap_err();
+            assert!(err.contains("credentials"), "{invalid:?}: {err}");
+        }
+        for invalid in [
+            "https://example.com/token with space",
+            "https://example.com/token\n",
+            "https://example.com/token\t",
+        ] {
+            let err = validate_endpoint_url(invalid, policy, "token_endpoint")
+                .unwrap_err();
+            assert!(err.contains("not a valid URL"), "{invalid:?}: {err}");
+        }
+        let err = validate_endpoint_url(
+            "https://example.com/token#fragment",
+            policy,
+            "token_endpoint",
+        )
+        .unwrap_err();
+        assert!(err.contains("fragment"), "{err}");
+        for valid in [
+            "https://example.com/token",
+            "https://idp.example.com/token?email=user@example.com",
+            "http://127.0.0.1:8080/token",
+            "http://localhost:8080/token",
+            "http://[::1]:8080/token",
+        ] {
+            assert!(
+                validate_endpoint_url(valid, policy, "token_endpoint").is_ok(),
+                "{valid:?} should be accepted"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn transport_error_retains_source_without_exposing_url_or_secrets() {
         let listener =

@@ -405,7 +405,8 @@
     "oidcCallbackFailed": "サインインを完了できませんでした。",
     "oidcCallbackFailedTitle": "サインイン失敗",
     "oidcCallbackMissingCode": "コールバックに認可コードがありません。",
-    "backToLogin": "サインインに戻る"
+    "backToLogin": "サインインに戻る",
+    "authCenterBadge": "認証センター"
   },
   "pages": {
     "origin": {

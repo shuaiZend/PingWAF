@@ -486,6 +486,20 @@ async fn exchange_center_code(
     (status, body)
 }
 
+fn parse_bridge_location(body: &[u8]) -> url::Url {
+    let text = String::from_utf8_lossy(body);
+    let marker = "content=\"0;url=";
+    let start = text
+        .find(marker)
+        .map(|index| index + marker.len())
+        .expect("bridge refresh URL");
+    let end = text[start..]
+        .find('"')
+        .map(|index| start + index)
+        .expect("bridge refresh URL terminator");
+    url::Url::parse(&text[start..end].replace("&amp;", "&")).unwrap()
+}
+
 fn parse_location(headers: &HeaderMap) -> url::Url {
     url::Url::parse(
         headers
@@ -883,9 +897,22 @@ async fn oauth2_and_ldap_plugin_login_round_trips() {
             .and_then(|v| v.to_str().ok()),
         Some("DENY")
     );
-    assert!(headers.get(header::CONTENT_SECURITY_POLICY).is_some());
+    assert_eq!(
+        headers
+            .get(header::REFERRER_POLICY)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+    let csp = headers
+        .get(header::CONTENT_SECURITY_POLICY)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    assert!(csp.contains("form-action 'self';"), "{csp}");
+    assert!(!csp.contains("console.example.com"), "{csp}");
+    assert!(!csp.contains("auth.example.com"), "{csp}");
     let page = String::from_utf8(body).unwrap();
     assert!(page.contains("action=\"/auth-center/login\""));
+    assert!(page.contains("<meta name=\"referrer\" content=\"origin\">"));
     assert!(page.contains("name=\"username\""));
     assert!(page.contains("name=\"password\""));
     assert!(!page.contains("service-secret"));
@@ -962,7 +989,7 @@ async fn oauth2_and_ldap_plugin_login_round_trips() {
     );
 
     // Wrong password returns a generic error and leaves the flow retryable.
-    let (status, _, body) = request(
+    let (status, headers, body) = request(
         &app,
         Method::POST,
         "/auth-center/login",
@@ -974,8 +1001,21 @@ async fn oauth2_and_ldap_plugin_login_round_trips() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        headers
+            .get(header::REFERRER_POLICY)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+    let error_csp = headers
+        .get(header::CONTENT_SECURITY_POLICY)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    assert!(error_csp.contains("form-action 'self';"), "{error_csp}");
+    assert!(!error_csp.contains("auth.example.com"), "{error_csp}");
     let error_page = String::from_utf8(body).unwrap();
     assert!(error_page.contains("Invalid username or password"));
+    assert!(error_page.contains("<meta name=\"referrer\" content=\"origin\">"));
     assert!(!error_page.contains("wrong-password"));
 
     // Correct credentials redirect to the downstream callback.
@@ -990,18 +1030,31 @@ async fn oauth2_and_ldap_plugin_login_round_trips() {
         Some(form_body("alice", "ldap-pass")),
     )
     .await;
-    assert!(
-        status.is_redirection(),
-        "ldap login failed: {status} {}",
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "ldap login bridge failed: {}",
         String::from_utf8_lossy(&body)
     );
+    assert_eq!(
+        headers
+            .get(header::REFERRER_POLICY)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+    let bridge_csp = headers
+        .get(header::CONTENT_SECURITY_POLICY)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    assert!(bridge_csp.contains("form-action 'self';"), "{bridge_csp}");
+    assert!(!bridge_csp.contains("console.example.com"), "{bridge_csp}");
     let cleared = headers
         .get_all(header::SET_COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .any(|cookie| cookie.contains("Max-Age=0"));
     assert!(cleared, "flow cookie must be cleared after login");
-    let down = parse_location(&headers);
+    let down = parse_bridge_location(&body);
     let down_pairs: HashMap<String, String> =
         down.query_pairs().into_owned().collect();
     assert_eq!(
@@ -1145,12 +1198,34 @@ async fn oauth2_and_ldap_plugin_login_round_trips() {
         "ldap-pass",
     )
     .await;
-    assert!(
-        status.is_redirection(),
-        "missing-subject login failed: {status} {}",
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "missing-subject login bridge failed: {}",
         String::from_utf8_lossy(&body)
     );
-    let missing_down = parse_location(&headers);
+    assert_eq!(
+        headers
+            .get(header::REFERRER_POLICY)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-referrer")
+    );
+    let missing_csp = headers
+        .get(header::CONTENT_SECURITY_POLICY)
+        .and_then(|value| value.to_str().ok())
+        .expect("csp");
+    assert!(missing_csp.contains("form-action 'self';"), "{missing_csp}");
+    assert!(!missing_csp.contains("127.0.0.1"), "{missing_csp}");
+    let missing_html = String::from_utf8_lossy(&body);
+    assert!(missing_html
+        .contains("<meta name=\"referrer\" content=\"no-referrer\">"));
+    assert!(missing_html.contains("http-equiv=\"refresh\""));
+    let set_cookie = headers
+        .get(header::SET_COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    assert!(set_cookie.contains("Max-Age=0"));
+    let missing_down = parse_bridge_location(&body);
     let missing_code = missing_down
         .query_pairs()
         .find_map(|(key, value)| (key == "code").then_some(value.to_string()))

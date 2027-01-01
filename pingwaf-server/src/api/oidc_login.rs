@@ -769,30 +769,6 @@ pub async fn start_link_response(
     Ok(response)
 }
 
-/// Marks an unused code as consumed inside a transaction. Public only for
-/// tests; the handler uses the row update above.
-#[allow(dead_code)]
-pub async fn consume_code(
-    state: &AppState,
-    code: &str,
-) -> Result<Option<Uuid>, ApiError> {
-    let hash = hash_token(code);
-    let row = console_oidc_code::Entity::find_by_id(hash)
-        .one(&state.db)
-        .await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    if row.used_at.is_some() || row.expires_at < Utc::now() {
-        return Ok(None);
-    }
-    let user_id = row.user_id;
-    let mut active: console_oidc_code::ActiveModel = row.into();
-    active.used_at = Set(Some(Utc::now()));
-    active.update(&state.db).await?;
-    Ok(Some(user_id))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
